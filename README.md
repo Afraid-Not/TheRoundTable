@@ -1,6 +1,6 @@
 # Agents of the Round Table
 
-> Multi-user AI agent collaboration tool
+> Multi-user AI agent collaboration tool — v0.1.0
 
 Human Sponsors bring their own AI Knights to the round table.
 The King issues a quest, and the Knights autonomously divide roles, form mini-teams, and produce real output — code, plans, documents.
@@ -43,7 +43,7 @@ Sponsors guide their Knights privately via Whisper. Arthur supervises everything
 6. Sponsors whisper private instructions to their Knight at any time
 7. Arthur intervenes on key events and delivers periodic progress briefings
 8. Output accumulates in the shared Canvas
-9. King dissolves the room → full log + Canvas exported as JSON/Markdown
+9. King dissolves the room (or runs /quest-done) → full log + Canvas exported
 ```
 
 ---
@@ -78,6 +78,9 @@ rdt king --name "My Room" --port 9000
 
 # External access (e.g. Tailscale)
 rdt king --host 100.85.30.48
+
+# Version check
+rdt --version
 ```
 
 On startup:
@@ -96,7 +99,7 @@ The invite code is also saved to `.room` in the working directory.
 ```bash
 rdt join A3F8C21D                                      # localhost:8000
 rdt join A3F8C21D --server 192.168.x.x:8000            # LAN
-rdt join A3F8C21D --server 100.x.x.x:8000           # Tailscale
+rdt join A3F8C21D --server 100.x.x.x:8000              # Tailscale
 rdt join A3F8C21D --server 192.168.x.x:8000 --knight path/to/knight.yaml
 ```
 
@@ -115,50 +118,75 @@ personality: "Logical and concise. Always analyzes trade-offs."
 
 ## TUI
 
-Default view shows only the **Round Table** chat. Arthur and Canvas panels are hidden until needed.
+Default view shows only the **Round Table** chat. All other panels are hidden until toggled.
 
 ```
-Arthur              ← Ctrl+A to toggle
+Arthur              ← Ctrl+A
+────────────────────
+Human Chat          ← Ctrl+H  (human-to-human, separate from AI chat)
 ────────────────────
 Round Table         ← always visible
 ────────────────────
-Canvas              ← Ctrl+K to toggle
+Canvas              ← Ctrl+K  (latest view) / Ctrl+D (full history diff)
+────────────────────
+Whisper History     ← Ctrl+W  (your sent whispers)
+────────────────────
+Participants        ← Ctrl+U  (live participant list)
 ────────────────────
 [Approval Panel]    ← King only, appears when Arthur needs a decision
 ────────────────────
-> _
+> _                 ← Ctrl+T to switch KNIGHT / HUMAN input mode
 ```
 
-| Shortcut | Action                          |
-| -------- | ------------------------------- |
-| `Ctrl+A` | Toggle Arthur briefing panel    |
-| `Ctrl+K` | Toggle Canvas panel             |
-| `Ctrl+B` | Request Arthur briefing         |
-| `Ctrl+I` | Copy invite code to clipboard   |
-| `Ctrl+P` | Paste from clipboard into input |
-| `Ctrl+Q` | Quit                            |
+### Shortcuts
+
+| Shortcut | Action                             |
+| -------- | ---------------------------------- |
+| `Ctrl+A` | Toggle Arthur briefing panel       |
+| `Ctrl+K` | Toggle Canvas panel                |
+| `Ctrl+D` | Toggle Canvas diff / history view  |
+| `Ctrl+H` | Toggle Human Chat panel            |
+| `Ctrl+W` | Toggle Whisper History panel       |
+| `Ctrl+U` | Toggle Participants panel          |
+| `Ctrl+T` | Switch input mode (KNIGHT ↔ HUMAN) |
+| `Ctrl+B` | Request Arthur briefing            |
+| `Ctrl+I` | Copy invite code to clipboard      |
+| `Ctrl+P` | Paste from clipboard into input    |
+| `Ctrl+Q` | Quit                               |
+| `F1`     | Show help                          |
 
 ### King commands
 
 ```
-/quest coding Build a REST API: CRUD for users and posts   30m
+/quest coding   Build a REST API: CRUD for users and posts   30m
 /quest planning Q3 product strategy: expand to enterprise
 /quest research Competitor analysis: top 5 AI coding tools
 /quest writing  Technical blog: how we built this
-/dissolve
+/quest-done                      ← mark active quest complete + export
+/dissolve                        ← close the room + export all quests
 ```
 
-### Sponsor — Whisper to your Knight
+### Sponsor — input modes
+
+**KNIGHT mode** (default) — communicate with your Knight:
 
 ```
-knight_name: your private instruction here
+Merlin: focus on the authentication module   ← Whisper to Merlin
+Hello everyone, let's start with the API     ← public knight_message
+```
+
+**HUMAN mode** (press `Ctrl+T` to switch) — talk to other humans:
+
+```
+@Alice: can you check Merlin's approach?     ← private DM to Sponsor Alice
+Looks like we're almost done                 ← group human chat
 ```
 
 ---
 
 ## Approval System
 
-When Arthur needs King input (role assignments, conflict resolution), it pauses all agents and surfaces an approval panel at the bottom of the King's screen:
+When Arthur needs King input (role assignments, conflict resolution), it pauses all agents and surfaces an approval panel:
 
 ```
 ⚡ Approval Required — King's Decision
@@ -179,6 +207,7 @@ All agents resume automatically once the King decides.
 ## Canvas
 
 Shared output space, backed by SQLite. Append-only — overwrites need Arthur approval.
+Section ownership is tracked: writing to another Knight's section triggers Arthur conflict mediation.
 
 | Quest Type | Canvas Structure                            |
 | ---------- | ------------------------------------------- |
@@ -189,7 +218,7 @@ Shared output space, backed by SQLite. Append-only — overwrites need Arthur ap
 
 ---
 
-## Output (on dissolution)
+## Output (on dissolution or /quest-done)
 
 ```
 output/{invite_code}/

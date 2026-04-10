@@ -384,6 +384,8 @@ Report the current progress to King and Sponsors:
 3-5 sentences."""
 
         response = await self._call_claude(prompt, focus="Progress briefing")
+        if response and await self._check_quest_completable(quest_id):
+            response += "\n\n[Arthur suggests: All canvas sections appear complete. King can run /quest-done to finish the quest.]"
         await self._send_briefing(response)
 
     async def _handle_canvas_overwrite(self, quest_id: int, payload: dict):
@@ -422,7 +424,32 @@ Briefly summarize the current progress:
 2-3 sentences."""
 
         response = await self._call_claude(prompt, focus="Periodic briefing")
+        if response and await self._check_quest_completable(quest["id"]):
+            response += "\n\n[Arthur suggests: All canvas sections appear complete. King can run /quest-done to finish the quest.]"
         await self._send_briefing(response)
+
+    async def _check_quest_completable(self, quest_id: int) -> bool:
+        """Return True if all canvas sections have been filled with real content."""
+        async with get_db() as db:
+            # Count sections where the latest entry is still a pending placeholder
+            cur = await db.execute(
+                """SELECT COUNT(DISTINCT section) as cnt FROM canvas
+                   WHERE quest_id=? AND id IN (
+                       SELECT MAX(id) FROM canvas WHERE quest_id=? GROUP BY section
+                   ) AND content LIKE '%(pending)%'""",
+                (quest_id, quest_id),
+            )
+            row = await cur.fetchone()
+            pending_sections = row["cnt"] if row else 0
+
+            cur = await db.execute(
+                "SELECT COUNT(DISTINCT section) as cnt FROM canvas WHERE quest_id=?",
+                (quest_id,),
+            )
+            row = await cur.fetchone()
+            total_sections = row["cnt"] if row else 0
+
+        return total_sections > 0 and pending_sections == 0
 
     # ------------------------------------------------------------------
     # Context builder (token optimization: summaries + recent N only)

@@ -211,10 +211,17 @@ def cmd_join(args) -> int:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    from importlib.metadata import version as _pkg_version, PackageNotFoundError
+    try:
+        _version = _pkg_version("agents-of-the-round-table")
+    except PackageNotFoundError:
+        _version = "dev"
+
     parser = argparse.ArgumentParser(
         prog="rdt",
         description="Agents of the Round Table",
     )
+    parser.add_argument("--version", "-V", action="version", version=f"rdt {_version}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     # rdt king

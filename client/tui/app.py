@@ -1,18 +1,20 @@
 """
 Agents of the Round Table — TUI
 
-Layout:
-┌─ Arthur Briefing ────────────────────┐
-│ Progress / Arthur Decision / Briefing│
-├─ Round Table Chat ───────────────────┤
-│ [Knight A] ...                       │
-│ [Knight B] ...                       │
-├─ Canvas ─────────────────────────────┤
-│ /src/main.py  ██░░ 40%               │
-│ /src/api.py   █░░░ 20%               │
-├─ Whisper Input ──────────────────────┤
-│ > _                                  │
-└──────────────────────────────────────┘
+Layout (all toggleable except Round Table):
+┌─ Arthur ────────────────┐  Ctrl+A
+├─ Human Chat ────────────┤  Ctrl+H
+├─ Round Table ───────────┤  always visible
+├─ Canvas ────────────────┤  Ctrl+K / Ctrl+D for diff
+├─ Whisper History ───────┤  Ctrl+W
+├─ Participants ──────────┤  Ctrl+U
+├─ [Approval] ────────────┤  King only
+├─ > _  [KNIGHT|HUMAN] ───┤  Ctrl+T to toggle mode
+└─────────────────────────┘
+
+Input modes:
+  KNIGHT (default) — knight_name: message (whisper) | plain text (knight_message)
+  HUMAN            — @name: message (DM) | plain text (group chat)
 """
 
 import asyncio
@@ -26,7 +28,10 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 from textual.widgets import Button, Footer, Header, Input, Label, RichLog, Rule, Static
 
-from client.tui.widgets import ApprovalPanel, ArthurPanel, CanvasPanel, ChatPanel
+from client.tui.widgets import (
+    ApprovalPanel, ArthurPanel, CanvasPanel, ChatPanel,
+    HumanChatPanel, ParticipantsPanel, WhisperPanel,
+)
 
 
 def _fmt_time(s: int) -> str:
@@ -119,13 +124,28 @@ class RoundTableApp(App):
         display: none;
         background: transparent;
     }
-    #canvas-section {
-        height: 30%;
+    #human-chat-section {
+        height: 20%;
         display: none;
         background: transparent;
     }
     #chat-section {
         height: 1fr;
+        background: transparent;
+    }
+    #canvas-section {
+        height: 30%;
+        display: none;
+        background: transparent;
+    }
+    #whisper-section {
+        height: 18%;
+        display: none;
+        background: transparent;
+    }
+    #participants-section {
+        height: 12%;
+        display: none;
         background: transparent;
     }
 
@@ -136,12 +156,16 @@ class RoundTableApp(App):
         text-style: bold;
         background: transparent;
     }
-    #lbl-arthur  { color: $accent; }
-    #lbl-chat    { color: $primary; }
-    #lbl-canvas  { color: $success; }
+    #lbl-arthur       { color: $accent; }
+    #lbl-chat         { color: $primary; }
+    #lbl-canvas       { color: $success; }
+    #lbl-human-chat   { color: $secondary; }
+    #lbl-whisper      { color: $warning; }
+    #lbl-participants { color: $primary; }
 
     /* panels — no border */
-    #arthur-panel, #chat-panel, #canvas-panel {
+    #arthur-panel, #chat-panel, #canvas-panel,
+    #human-chat-panel, #whisper-panel, #participants-panel {
         border: none;
         padding: 0 1;
         height: 1fr;
@@ -188,6 +212,11 @@ class RoundTableApp(App):
         Binding("ctrl+q", "quit", "Quit"),
         Binding("ctrl+a", "toggle_arthur", "Arthur"),
         Binding("ctrl+k", "toggle_canvas", "Canvas"),
+        Binding("ctrl+d", "toggle_canvas_diff", "Diff"),
+        Binding("ctrl+h", "toggle_human_chat", "HChat"),
+        Binding("ctrl+w", "toggle_whisper", "Whisper"),
+        Binding("ctrl+u", "toggle_participants", "Users"),
+        Binding("ctrl+t", "toggle_input_mode", "Mode"),
         Binding("ctrl+b", "request_briefing", "Briefing"),
         Binding("ctrl+i", "copy_invite", "Copy Code"),
         Binding("ctrl+p", "paste_clipboard", "Paste"),
@@ -214,6 +243,7 @@ class RoundTableApp(App):
         self._on_knight_start = on_knight_start
         self._ws = None
         self._ws_task: asyncio.Task | None = None
+        self._input_mode = "knight"  # "knight" | "human"
 
     # ------------------------------------------------------------------
     # Layout
@@ -227,6 +257,11 @@ class RoundTableApp(App):
             yield Rule()
             yield ArthurPanel(id="arthur-panel")
 
+        with Vertical(id="human-chat-section"):
+            yield Label("Human Chat", id="lbl-human-chat", classes="section-label")
+            yield Rule()
+            yield HumanChatPanel(id="human-chat-panel")
+
         with Vertical(id="chat-section"):
             yield Label("Round Table", id="lbl-chat", classes="section-label")
             yield Rule()
@@ -237,15 +272,25 @@ class RoundTableApp(App):
             yield Rule()
             yield CanvasPanel(id="canvas-panel")
 
+        with Vertical(id="whisper-section"):
+            yield Label("Whisper History", id="lbl-whisper", classes="section-label")
+            yield Rule()
+            yield WhisperPanel(id="whisper-panel")
+
+        with Vertical(id="participants-section"):
+            yield Label("Participants", id="lbl-participants", classes="section-label")
+            yield Rule()
+            yield ParticipantsPanel(id="participants-panel")
+
         if self.role == "king":
             yield ApprovalPanel(id="approval-panel")
 
         yield Rule()
 
         if self.role == "king":
-            placeholder = "/quest [coding|planning|research|writing] title: description  |  /dissolve"
+            placeholder = "/quest [coding|planning|research|writing] title: description  |  /dissolve  |  /quest-done"
         else:
-            placeholder = f"Whisper → {self.knight_name}  (knight_name: message)"
+            placeholder = f"[KNIGHT] whisper: knight_name: msg | chat: plain text"
         with Horizontal(id="input-row"):
             yield Static(">", id="input-prompt")
             yield Input(placeholder=placeholder, id="whisper-input")
@@ -269,14 +314,12 @@ class RoundTableApp(App):
     def apply_knight_info(self, name: str, role: str, personality: str) -> None:
         """Called by LobbyScreen after the user fills in knight details."""
         self.knight_name = name
-        # TUI is a pure observer — connects without knight_name (Knight subprocess registers separately)
         self.title = f"Agents of the Round Table | {name}"
         try:
             inp = self.query_one("#whisper-input", Input)
-            inp.placeholder = f"Whisper → {name}  (knight_name: message)"
+            inp.placeholder = f"[KNIGHT] whisper: knight_name: msg | chat: plain text"
         except Exception:
             pass
-        # Start Knight subprocess (after lobby confirmation)
         if self._on_knight_start:
             self._on_knight_start(name, role, personality)
         self._ws_task = asyncio.create_task(self._ws_loop())
@@ -309,16 +352,16 @@ class RoundTableApp(App):
         content = msg.get("content", "")
 
         if msg_type in ("arthur_decision", "arthur_summary"):
-            self.call_from_thread_or_async(
+            self.call_later(
                 self.query_one(ArthurPanel).add_message, sender, content, style="bold yellow"
             )
-            self.call_from_thread_or_async(
+            self.call_later(
                 self.query_one(ChatPanel).add_message, "Arthur", content, style="yellow"
             )
 
         elif msg_type == "knight_message":
             style = "cyan" if sender == self.knight_name else "white"
-            self.call_from_thread_or_async(
+            self.call_later(
                 self.query_one(ChatPanel).add_message, sender, content, style=style
             )
 
@@ -347,15 +390,15 @@ class RoundTableApp(App):
             )
 
         elif msg_type == "system":
-            self.call_from_thread_or_async(
+            self.call_later(
                 self.query_one(ChatPanel).add_message, "◆", content, style="dim"
             )
             if "dissolved" in content.lower():
                 self.call_later(self.exit)
 
         elif msg_type == "whisper":
-            # Whisper addressed to me
-            self.call_from_thread_or_async(
+            # Whisper received (Knight subprocess or this TUI is the target)
+            self.call_later(
                 self.query_one(ChatPanel).add_message,
                 f"[Whisper from {sender}]",
                 content,
@@ -364,13 +407,34 @@ class RoundTableApp(App):
 
         elif msg_type == "canvas_update":
             canvas_data = msg.get("canvas", [])
-            self.call_from_thread_or_async(
+            self.call_later(
                 self.query_one(CanvasPanel).update_canvas, canvas_data
             )
 
-    def call_from_thread_or_async(self, fn: Callable, *args, **kwargs):
-        """Update Textual UI from an asyncio context"""
-        self.call_later(fn, *args, **kwargs)
+        elif msg_type == "canvas_history":
+            history = msg.get("history", [])
+            self.call_later(
+                self.query_one(CanvasPanel).update_history, history
+            )
+
+        elif msg_type == "participants_update":
+            participants = msg.get("participants", [])
+            self.call_later(
+                self.query_one(ParticipantsPanel).update_participants, participants
+            )
+
+        elif msg_type == "human_chat":
+            self.call_later(
+                self.query_one(HumanChatPanel).add_message, sender, content
+            )
+
+        elif msg_type == "human_dm":
+            dm_to = msg.get("to", "")
+            self.call_later(
+                self.query_one(HumanChatPanel).add_message, sender, content, dm_to
+            )
+            # also notify in status bar
+            self._update_status(f"DM from {sender}")
 
     # ------------------------------------------------------------------
     # Input handling
@@ -380,7 +444,7 @@ class RoundTableApp(App):
         """Terminal paste → insert into Input"""
         inp = self.query_one("#whisper-input", Input)
         if inp.has_focus:
-            return  # if Input has focus, let it handle itself
+            return
         pos = inp.cursor_position
         inp.value = inp.value[:pos] + event.text + inp.value[pos:]
         inp.cursor_position = pos + len(event.text)
@@ -393,25 +457,33 @@ class RoundTableApp(App):
 
         event.input.clear()
 
-        # King-only commands
+        # King-only commands (always in knight mode logic)
         if self.role == "king":
             await self._handle_king_input(text)
             return
 
-        # Sponsor: "knight_name: message" → Whisper
+        # Sponsor in HUMAN mode
+        if self._input_mode == "human":
+            await self._handle_human_input(text)
+            return
+
+        # Sponsor in KNIGHT mode: "knight_name: message" → Whisper
         if ":" in text:
             target, _, message = text.partition(":")
             target = target.strip()
             message = message.strip()
-            if target and message:
+            if target and message and " " not in target:
                 await self._ws.send(json.dumps({
                     "type": "whisper",
                     "target_knight": target,
                     "content": message,
                 }))
-                self.query_one(ChatPanel).add_message(
-                    f"[Whisper → {target}]", message, style="magenta"
-                )
+                # Show in whisper panel instead of chat
+                self.query_one(WhisperPanel).add_sent(target, message)
+                # Also ensure whisper panel is visible
+                whisper_section = self.query_one("#whisper-section")
+                if not whisper_section.display:
+                    whisper_section.display = True
                 return
 
         # plain knight_message (Sponsor)
@@ -421,12 +493,46 @@ class RoundTableApp(App):
                 "content": text,
             }))
 
+    async def _handle_human_input(self, text: str) -> None:
+        """Handle input in HUMAN mode: @name: msg → DM, plain → group chat"""
+        if text.startswith("@") and ":" in text:
+            rest = text[1:]  # strip @
+            target, _, message = rest.partition(":")
+            target = target.strip()
+            message = message.strip()
+            if target and message:
+                await self._ws.send(json.dumps({
+                    "type": "human_dm",
+                    "target": target,
+                    "content": message,
+                }))
+                # Echo in human chat panel
+                my_name = "King" if self.role == "king" else self.sponsor_name
+                self.query_one(HumanChatPanel).add_message(my_name, message, dm_to=target)
+                return
+
+        # Group human chat
+        await self._ws.send(json.dumps({
+            "type": "human_chat",
+            "content": text,
+        }))
+
     async def _handle_king_input(self, text: str) -> None:
+        # King can also use human chat mode
+        if self._input_mode == "human":
+            await self._handle_human_input(text)
+            return
+
         QUEST_TYPES = {"coding", "planning", "research", "writing"}
 
         if text.startswith("/dissolve"):
             await self._ws.send(json.dumps({"type": "dissolve"}))
             self._update_status("Dissolve command sent.")
+            return
+
+        if text.startswith("/quest-done"):
+            await self._ws.send(json.dumps({"type": "quest_done"}))
+            self._update_status("Quest marked as done.")
             return
 
         if text.startswith("/quest"):
@@ -477,7 +583,7 @@ class RoundTableApp(App):
             self._update_status(f"Quest issued: {title}{time_note}")
             return
 
-        self._update_status("King commands: /quest [type] title: description [30m]  |  /dissolve")
+        self._update_status("King: /quest [type] title: desc [30m]  |  /quest-done  |  /dissolve")
 
     # ------------------------------------------------------------------
     # Actions
@@ -516,6 +622,56 @@ class RoundTableApp(App):
         section = self.query_one("#canvas-section")
         section.display = not section.display
 
+    async def action_toggle_canvas_diff(self) -> None:
+        """Toggle canvas diff/history view. Shows canvas if hidden."""
+        canvas_section = self.query_one("#canvas-section")
+        if not canvas_section.display:
+            canvas_section.display = True
+        panel = self.query_one(CanvasPanel)
+        entering_diff = panel.toggle_diff()
+        if entering_diff and self._ws:
+            # Request full history from server
+            await self._ws.send(json.dumps({"type": "canvas_history_request"}))
+            self._update_status("Canvas diff: loading history...")
+        else:
+            self._update_status("Canvas: back to live view.")
+
+    def action_toggle_human_chat(self) -> None:
+        section = self.query_one("#human-chat-section")
+        section.display = not section.display
+        if section.display:
+            self._update_status("Human Chat visible — Ctrl+T to switch input mode.")
+
+    def action_toggle_whisper(self) -> None:
+        section = self.query_one("#whisper-section")
+        section.display = not section.display
+
+    def action_toggle_participants(self) -> None:
+        section = self.query_one("#participants-section")
+        section.display = not section.display
+
+    def action_toggle_input_mode(self) -> None:
+        """Toggle between KNIGHT and HUMAN input mode."""
+        inp = self.query_one("#whisper-input", Input)
+        prompt = self.query_one("#input-prompt", Static)
+        if self._input_mode == "knight":
+            self._input_mode = "human"
+            prompt.update("[H>]")
+            prompt.styles.color = "green"
+            inp.placeholder = "@name: DM message  |  plain text: group chat"
+            # Auto-show human chat panel
+            self.query_one("#human-chat-section").display = True
+            self._update_status("HUMAN mode — @name: DM | plain: group | Ctrl+T to switch back")
+        else:
+            self._input_mode = "knight"
+            prompt.update(">")
+            prompt.styles.color = None
+            if self.role == "king":
+                inp.placeholder = "/quest [type] title: desc  |  /quest-done  |  /dissolve"
+            else:
+                inp.placeholder = "[KNIGHT] whisper: knight_name: msg | chat: plain text"
+            self._update_status("KNIGHT mode — whisper: knight_name: msg | plain: chat")
+
     def action_paste_clipboard(self) -> None:
         try:
             import pyperclip
@@ -545,9 +701,14 @@ class RoundTableApp(App):
 
     def action_help(self) -> None:
         if self.role == "king":
-            msg = "/quest [coding|planning|research|writing] title: desc | /dissolve | Ctrl+B: briefing | Ctrl+C: quit"
+            msg = ("/quest [type] title: desc | /quest-done | /dissolve | "
+                   "Ctrl+A: Arthur | Ctrl+K: Canvas | Ctrl+D: Diff | "
+                   "Ctrl+H: HChat | Ctrl+W: Whisper | Ctrl+U: Users | "
+                   "Ctrl+T: Mode | Ctrl+B: Briefing")
         else:
-            msg = "Whisper: 'knight_name: message' | plain text: knight_message | Ctrl+B: briefing | Ctrl+C: quit"
+            msg = ("KNIGHT: knight_name: msg (whisper) | plain (chat) | "
+                   "HUMAN: @name: DM | plain (group) | "
+                   "Ctrl+T: toggle mode | Ctrl+H: HChat | Ctrl+W: Whisper | Ctrl+U: Users")
         self.query_one(ChatPanel).add_message("Help", msg, style="dim")
 
     def _update_status(self, text: str) -> None:
