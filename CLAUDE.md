@@ -197,40 +197,64 @@ rdt join CODE --server 100.85.30.48:8000 --knight my_knight.yaml
 Default view shows only **Round Table** (chat). Arthur and Canvas are hidden.
 
 ```
-Arthur          ← Ctrl+A to toggle
-────────────────
-Round Table     ← always visible
-────────────────
-Canvas          ← Ctrl+K to toggle
-────────────────
-[Approval]      ← appears on King's screen when Arthur needs a decision
-────────────────
-> _             ← whisper / quest input
+Arthur              ← Ctrl+A
+────────────────────
+Human Chat          ← Ctrl+H  (human-to-human, independent of AI chat)
+────────────────────
+Round Table         ← always visible
+────────────────────
+Canvas              ← Ctrl+K (latest) / Ctrl+D (full history diff)
+────────────────────
+Whisper History     ← Ctrl+W  (own sent whispers only)
+────────────────────
+Participants        ← Ctrl+U  (live list: 👑 King / 🛡 Sponsor → Knight)
+────────────────────
+[Approval]          ← King only, appears when Arthur needs a decision
+────────────────────
+> _                 ← Ctrl+T to switch KNIGHT / HUMAN input mode
 ```
 
-| Shortcut | Action                          |
-| -------- | ------------------------------- |
-| `Ctrl+A` | Toggle Arthur briefing panel    |
-| `Ctrl+K` | Toggle Canvas panel             |
-| `Ctrl+B` | Request Arthur briefing         |
-| `Ctrl+I` | Copy invite code to clipboard   |
-| `Ctrl+P` | Paste from clipboard into input |
-| `Ctrl+Q` | Quit                            |
+| Shortcut | Action                                 |
+| -------- | -------------------------------------- |
+| `Ctrl+A` | Toggle Arthur briefing panel           |
+| `Ctrl+K` | Toggle Canvas panel (latest view)      |
+| `Ctrl+D` | Toggle Canvas diff / full history view |
+| `Ctrl+H` | Toggle Human Chat panel                |
+| `Ctrl+W` | Toggle Whisper History panel           |
+| `Ctrl+U` | Toggle Participants panel              |
+| `Ctrl+T` | Switch input mode (KNIGHT ↔ HUMAN)     |
+| `Ctrl+B` | Request Arthur briefing                |
+| `Ctrl+E` | Copy invite code to clipboard          |
+| `Ctrl+P` | Paste from clipboard into input        |
+| `Ctrl+Q` | Quit                                   |
+| `F1`     | Show help                              |
 
 ### King input commands
 
 ```
-/quest coding Build a REST API: CRUD for users and posts
-/quest planning Q3 product strategy: expand to enterprise
-/quest research Competitor analysis: top 5 AI coding tools
-/quest writing Technical blog: how we built this
-/dissolve
+/quest coding : Build a REST API with CRUD for users and posts
+/quest planning : Q3 product strategy — expand to enterprise
+/quest research : Competitor analysis of top 5 AI coding tools
+/quest writing : Technical blog post on how we built this
+/quest-done      ← mark active quest complete and export
+/dissolve        ← close the room and export all quests
 ```
 
 ### Sponsor input
 
+**KNIGHT mode** (default):
+
 ```
 Whisper to knight:   knight_name: your private instruction here
+Public chat:         plain text (sent as knight_message)
+```
+
+**HUMAN mode** (press `Ctrl+T`):
+
+```
+DM to a Sponsor:     @SponsorName: message
+Group human chat:    plain text (broadcast to all humans)
+DM to King:          @King: message
 ```
 
 ---
@@ -267,6 +291,8 @@ All events are written to SQLite.
 | `arthur_decision` | Arthur's approval/modification/conflict decision |
 | `arthur_summary`  | Arthur's session-end summary                     |
 | `canvas_change`   | Canvas change history (who, when, what)          |
+| `human_chat`      | Human group chat message                         |
+| `human_dm`        | Human 1:1 DM (Sponsor ↔ Sponsor or King)         |
 | `system`          | Join/leave/quest/session/dissolve events         |
 
 ---
@@ -283,6 +309,7 @@ Arthur dynamically designs the Canvas based on the quest content.
 | `writing`  | TOC + per-chapter sections                       |
 
 Canvas is **append-only**. Overwrites require Arthur approval.
+Section ownership is enforced: writing to another Knight's section triggers a `conflict_detected` Arthur event.
 
 ---
 
@@ -299,12 +326,46 @@ Canvas is **append-only**. Overwrites require Arthur approval.
 
 ---
 
+## Versioning
+
+`pyproject.toml` is the single source of truth for the version number (SemVer: `major.minor.patch`).
+Runtime reads it via `importlib.metadata.version("agents-of-the-round-table")`.
+
+To release a new version:
+
+1. Update `version` in `pyproject.toml`
+2. Add entry to `CHANGELOG.md`
+3. Commit: `git commit -m "chore: release vx.x.x"`
+4. Tag: `git tag vx.x.x && git push origin vx.x.x`
+5. Merge `dev` → `main` via PR
+
+---
+
+## Branch Strategy
+
+| Branch        | Purpose                                     |
+| ------------- | ------------------------------------------- |
+| `main`        | Stable releases only — tagged with `vx.x.x` |
+| `dev`         | Default branch — active development         |
+| `feature/xxx` | Individual features — PR into `dev`         |
+
+Workflow:
+
+```
+feature/xxx  →  dev  →  (release)  →  main  [tag vx.x.x]
+```
+
+---
+
 ## Development Notes
 
 - The server **never** calls the Claude API. All AI inference is client-side.
 - Arthur intervenes **event-driven only**. Reading the full live log is forbidden.
 - The King has **no Knight**. Only Arthur.
 - Canvas is **append-only**. Overwrites only after Arthur approval.
+- Section ownership violations push a `conflict_detected` event to Arthur for mediation.
+- Arthur suggests `/quest-done` in briefings when all canvas sections are filled.
+- Human chat (`human_chat` / `human_dm`) is routed only to TUI connections, not Knight subprocesses.
 - Whispers are delivered only to the target Knight client but are logged server-side.
 - Arthur **must** write a summary to SQLite when a session closes.
 - Invite codes are 8-character hex (`token_hex(4).upper()`) — alphanumeric only, no special chars.

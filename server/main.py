@@ -14,8 +14,13 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from pydantic import BaseModel
 
 from server.db import init_db, get_db
-from server.canvas import append_canvas, get_canvas_summary
+from server.canvas import append_canvas, get_canvas_summary, get_canvas_history, get_section_owner
 from server.exporter import export_room
+
+# Set by CLI at startup; controls where /dissolve and /quest-done write files
+OUTPUT_BASE: str = "./output"
+GITHUB_REPO: str = ""
+GITHUB_TOKEN: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +226,11 @@ async def _websocket_handler(ws: WebSocket, invite_code: str):
         content=f"{label} joined.",
         session_id=None,
     )
+    await _broadcast_participants(room_id)
+
+    # Send room_info (GitHub repo) to Knight on join
+    if knight_name and GITHUB_REPO:
+        await ws.send_json({"type": "room_info", "github_repo": GITHUB_REPO})
 
     # Send current canvas state when Knight connects (prevent timing issues)
     if knight_name:
@@ -270,6 +280,7 @@ async def _websocket_handler(ws: WebSocket, invite_code: str):
             content=f"{label} has left.",
             session_id=None,
         )
+        await _broadcast_participants(room_id)
         print(f"[-] {label} left room {room_id}", flush=True)
 
 
@@ -358,13 +369,14 @@ async def _handle_message(
             participant_id=participant_id,
             label=label,
             log_type="system",
-            content=f"Quest issued: [{data['quest_type']}] {data['title']}{time_note}",
+            content=f"Quest issued: [{data['quest_type']}] {data['title']}{time_note} — Arthur is reviewing...",
             session_id=session_id,
         )
         await _push_arthur_event(room_id, "role_proposal", {
             "trigger": "quest_started",
             "quest_id": quest_id,
             "title": data["title"],
+            "description": data.get("description", ""),
             "type": data["quest_type"],
         })
 
@@ -458,6 +470,16 @@ async def _handle_message(
                     "section": section,
                 })
 
+            # section ownership violation check
+            owner = await get_section_owner(quest["id"], section)
+            if owner and owner != label:
+                await _push_arthur_event(room_id, "conflict_detected", {
+                    "type": "section_violation",
+                    "section": section,
+                    "assigned_owner": owner,
+                    "actual_writer": label,
+                })
+
         # log change history + broadcast
         session_id = await _get_active_session(room_id)
         await _log_and_broadcast(
@@ -519,10 +541,14 @@ async def _handle_message(
                 "UPDATE room SET dissolved_at = datetime('now') WHERE id = ?",
                 (room_id,),
             )
+            cur = await db.execute("SELECT invite_code FROM room WHERE id = ?", (room_id,))
+            room_row = await cur.fetchone()
             await db.commit()
 
+        invite_code = room_row["invite_code"] if room_row else "unknown"
+
         # Export before broadcasting dissolve
-        created = await export_room(room_id)
+        created = await export_room(room_id, OUTPUT_BASE)
         if created:
             print(f"\n[Export] {len(created)} files saved:", flush=True)
             for f in created:
@@ -530,13 +556,186 @@ async def _handle_message(
 
         await manager.broadcast(room_id, {
             "type": "system",
-            "content": f"The Round Table is dissolved. {len(created)} files exported to ./output/",
+            "content": f"The Round Table is dissolved. {len(created)} files exported to {OUTPUT_BASE}/",
         })
+
+        # Notify Arthur to finalize GitHub (final push + PR + merge)
+        if GITHUB_REPO:
+            await _notify_arthur_github_finalize(room_id)
+
+    elif msg_type == "quest_done" and role == "king":
+        async with db_factory() as db:
+            cur = await db.execute(
+                "SELECT id FROM quests WHERE room_id=? AND status='active' ORDER BY created_at DESC LIMIT 1",
+                (room_id,),
+            )
+            quest = await cur.fetchone()
+        if not quest:
+            return
+        session_id = await _get_active_session(room_id)
+        await _push_arthur_event(room_id, "session_closed", {
+            "reason": "king_done",
+            "session_id": session_id,
+        })
+        async with db_factory() as db:
+            await db.execute(
+                "UPDATE quests SET status='done', completed_at=datetime('now') WHERE id=?",
+                (quest["id"],),
+            )
+            await db.commit()
+        created = await export_room(room_id, OUTPUT_BASE)
+        await manager.broadcast(room_id, {
+            "type": "system",
+            "content": f"✅ Quest marked complete by King. {len(created)} files exported to {OUTPUT_BASE}/",
+        })
+
+        # Notify Arthur to finalize GitHub (final push + PR + merge)
+        if GITHUB_REPO:
+            await _notify_arthur_github_finalize(room_id)
+
+    elif msg_type == "phase_done" and role == "king":
+        # King manually declares current phase complete → notify Arthur
+        async with db_factory() as db:
+            cur = await db.execute(
+                "SELECT phase_number FROM quests WHERE room_id=? AND status='active' ORDER BY created_at DESC LIMIT 1",
+                (room_id,),
+            )
+            quest = await cur.fetchone()
+        phase_num = quest["phase_number"] if quest else 1
+        arthur_pid = await _get_arthur_pid(room_id)
+        if arthur_pid:
+            await manager.send(arthur_pid, {
+                "type": "phase_push_request",
+                "phase_number": phase_num,
+            })
+        await _log_and_broadcast(
+            room_id=room_id, participant_id=participant_id, label=label,
+            log_type="system", content=f"Phase {phase_num} marked done by King — Arthur is preparing push...",
+            session_id=await _get_active_session(room_id),
+        )
+
+    elif msg_type == "github_pull_notify" and role == "arthur":
+        # Arthur signals phase push complete → broadcast to all Knights
+        branch = data.get("branch", "")
+        phase = data.get("phase", 1)
+        await manager.broadcast(room_id, {
+            "type": "github_pull_notify",
+            "branch": branch,
+            "phase": phase,
+        })
+
+    elif msg_type == "canvas_history_request":
+        async with db_factory() as db:
+            cur = await db.execute(
+                "SELECT id FROM quests WHERE room_id=? AND status='active' ORDER BY created_at DESC LIMIT 1",
+                (room_id,),
+            )
+            quest = await cur.fetchone()
+        if not quest:
+            return
+        history = await get_canvas_history(quest["id"])
+        await manager.send(participant_id, {
+            "type": "canvas_history",
+            "history": history,
+        })
+
+    elif msg_type == "human_chat" and role in ("king", "sponsor"):
+        content = data.get("content", "")
+        if not content:
+            return
+        session_id = await _get_active_session(room_id)
+        async with db_factory() as db:
+            await db.execute(
+                """INSERT INTO messages (session_id, log_type, sender_id, sender_label, content)
+                   VALUES (?, 'human_chat', ?, ?, ?)""",
+                (session_id, participant_id, label, content),
+            )
+            await db.commit()
+        await manager.broadcast(room_id, {
+            "type": "human_chat",
+            "from": label,
+            "content": content,
+            "ts": datetime.utcnow().isoformat(),
+        })
+
+    elif msg_type == "human_dm" and role in ("king", "sponsor"):
+        target_name = data.get("target", "")
+        content = data.get("content", "")
+        if not content or not target_name:
+            return
+        async with db_factory() as db:
+            if target_name.lower() == "king":
+                cur = await db.execute(
+                    "SELECT id FROM participants WHERE room_id=? AND role='king' AND left_at IS NULL",
+                    (room_id,),
+                )
+            else:
+                cur = await db.execute(
+                    """SELECT id FROM participants
+                       WHERE room_id=? AND role='sponsor' AND sponsor_name=?
+                       AND knight_name IS NULL AND left_at IS NULL""",
+                    (room_id, target_name),
+                )
+            target_row = await cur.fetchone()
+        if not target_row:
+            return
+        msg = {
+            "type": "human_dm",
+            "from": label,
+            "to": target_name,
+            "content": content,
+            "ts": datetime.utcnow().isoformat(),
+        }
+        await manager.send(target_row["id"], msg)
+        session_id = await _get_active_session(room_id)
+        async with db_factory() as db:
+            await db.execute(
+                """INSERT INTO messages (session_id, log_type, sender_id, sender_label, target_id, content)
+                   VALUES (?, 'human_dm', ?, ?, ?, ?)""",
+                (session_id, participant_id, label, target_row["id"], content),
+            )
+            await db.commit()
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+async def _broadcast_participants(room_id: int):
+    """Broadcast the current participant list to all connections in a room."""
+    async with get_db() as db:
+        cur = await db.execute(
+            """SELECT role, sponsor_name, knight_name, knight_role
+               FROM participants
+               WHERE room_id = ? AND left_at IS NULL AND role != 'arthur'
+               ORDER BY joined_at""",
+            (room_id,),
+        )
+        rows = await cur.fetchall()
+
+    king = None
+    sponsors: dict[str, dict] = {}
+    for r in rows:
+        if r["role"] == "king":
+            king = {"role": "king", "display": "King", "dm_target": "King"}
+        elif r["role"] == "sponsor":
+            name = r["sponsor_name"]
+            if name not in sponsors:
+                sponsors[name] = {"role": "sponsor", "display": name, "dm_target": name}
+            if r["knight_name"]:
+                sponsors[name]["knight"] = r["knight_name"]
+                sponsors[name]["knight_role"] = r["knight_role"] or ""
+
+    result = []
+    if king:
+        result.append(king)
+    result.extend(sponsors.values())
+
+    await manager.broadcast(room_id, {
+        "type": "participants_update",
+        "participants": result,
+    })
+
 
 async def _quest_timer(room_id: int, quest_id: int, seconds: int):
     """When the time limit expires: request Arthur to wrap up + auto-export"""
@@ -564,12 +763,12 @@ async def _quest_timer(room_id: int, quest_id: int, seconds: int):
         )
         await db.commit()
     # auto export
-    created = await export_room(room_id)
+    created = await export_room(room_id, OUTPUT_BASE)
     if created:
         print(f"[Export] {len(created)} files saved.", flush=True)
     await manager.broadcast(room_id, {
         "type": "system",
-        "content": f"Quest complete. {len(created)} files exported to ./output/",
+        "content": f"Quest complete. {len(created)} files exported to {OUTPUT_BASE}/",
     })
 
 
@@ -621,6 +820,23 @@ async def _log_and_broadcast(
     })
 
 
+async def _get_arthur_pid(room_id: int) -> int | None:
+    async with get_db() as db:
+        cur = await db.execute(
+            "SELECT id FROM participants WHERE room_id=? AND role='arthur' AND left_at IS NULL",
+            (room_id,),
+        )
+        row = await cur.fetchone()
+    return row["id"] if row else None
+
+
+async def _notify_arthur_github_finalize(room_id: int):
+    """Tell Arthur to do final push + PR + merge on dissolve."""
+    arthur_pid = await _get_arthur_pid(room_id)
+    if arthur_pid:
+        await manager.send(arthur_pid, {"type": "github_finalize"})
+
+
 async def _push_arthur_event(room_id: int, event_type: str, payload: dict):
     async with get_db() as db:
         cur = await db.execute(
@@ -647,7 +863,15 @@ if __name__ == "__main__":
     parser.add_argument("--name", default="Round Table", help="Room name")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--output", default="./output", metavar="DIR", help="Output directory for exports (default: ./output)")
+    parser.add_argument("--github-repo", default="", help="GitHub repo URL")
+    parser.add_argument("--github-token", default="", help="GitHub token")
     args = parser.parse_args()
+
+    import server.main as _self
+    _self.OUTPUT_BASE = args.output
+    _self.GITHUB_REPO = args.github_repo or ""
+    _self.GITHUB_TOKEN = args.github_token or ""
 
     # auto-create room on server start
     async def _bootstrap():
@@ -655,8 +879,8 @@ if __name__ == "__main__":
         async with get_db() as db:
             invite_code = secrets.token_hex(4).upper()  # 8 hex chars, alphanumeric only
             cursor = await db.execute(
-                "INSERT INTO room (name, invite_code) VALUES (?, ?)",
-                (args.name, invite_code),
+                "INSERT INTO room (name, invite_code, github_repo, github_token) VALUES (?, ?, ?, ?)",
+                (args.name, invite_code, args.github_repo or None, args.github_token or None),
             )
             await db.commit()
 

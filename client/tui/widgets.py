@@ -1,17 +1,24 @@
 """
 Custom widgets
 
-ArthurPanel  — Arthur briefing log (top)
-ChatPanel    — Round Table conversation log (middle)
-CanvasPanel  — Canvas status (bottom)
+ArthurPanel      — Arthur briefing log
+ChatPanel        — Round Table conversation log
+CanvasPanel      — Canvas status (latest or diff/history view)
+ParticipantsPanel— Real-time participant list
+WhisperPanel     — Sent whisper history
+HumanChatPanel   — Human-to-human chat (group + DM)
+ApprovalPanel    — King approval request
 """
+
+from datetime import datetime
+
+from rich.text import Text as RichText
 
 from textual.app import ComposeResult
 from textual.containers import Horizontal
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Button, Input, RichLog, Static
-from rich.text import Text
 
 
 class ArthurPanel(RichLog):
@@ -28,11 +35,15 @@ class ArthurPanel(RichLog):
         self.auto_scroll = True
         self.markup = True
         self.highlight = True
+        self.wrap = True
 
     def add_message(self, sender: str, content: str, style: str = "yellow") -> None:
-        self.write(Text(f"[{sender}]", style=f"bold {style}"))
-        for line in content.splitlines():
-            self.write(Text(f"  {line}", style=style))
+        ts = datetime.now().strftime("%H:%M")
+        self.write(RichText.assemble(
+            (f"[{ts}] ", "dim"),
+            (f"[{sender}] ", f"bold {style}"),
+            (content, style),
+        ))
 
 
 class ChatPanel(RichLog):
@@ -54,16 +65,20 @@ class ChatPanel(RichLog):
         self.border_title = "Round Table"
         self.auto_scroll = True
         self.markup = True
+        self.wrap = True
 
     def add_message(self, sender: str, content: str, style: str = "white") -> None:
         color = self.SENDER_COLORS.get(sender, style)
-        self.write(Text(f"[{sender}]", style=f"bold {color}"))
-        for line in content.splitlines():
-            self.write(Text(f"  {line}", style=color))
+        ts = datetime.now().strftime("%H:%M")
+        self.write(RichText.assemble(
+            (f"[{ts}] ", "dim"),
+            (f"[{sender}] ", f"bold {color}"),
+            (content, color),
+        ))
 
 
 class CanvasPanel(RichLog):
-    """Canvas status panel — displays content by section"""
+    """Canvas status panel — supports latest view and full history (diff) view"""
 
     DEFAULT_CSS = """
     CanvasPanel {
@@ -71,27 +86,178 @@ class CanvasPanel(RichLog):
     }
     """
 
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._diff_mode = False
+        self._latest_data: list[dict] = []
+
     def on_mount(self) -> None:
         self.border_title = "Canvas"
         self.auto_scroll = True
         self.markup = True
-        self.write(Text("Canvas is empty. Issue a quest to get started.", style="dim"))
+        self.wrap = True
+        self.write(RichText("Canvas is empty. Issue a quest to get started.", style="dim"))
 
     def update_canvas(self, canvas_data: list[dict]) -> None:
+        self._latest_data = canvas_data
+        if not self._diff_mode:
+            self._render_latest(canvas_data)
+
+    def _render_latest(self, canvas_data: list[dict]) -> None:
         self.clear()
         if not canvas_data:
-            self.write(Text("Canvas is empty.", style="dim"))
+            self.write(RichText("Canvas is empty.", style="dim"))
             return
-
         for entry in canvas_data:
             section = entry.get("section", "")
             content = entry.get("content", "")
             approved = entry.get("approved_by_arthur", 0)
-            approval_mark = "✓" if approved else "⏳"
+            mark = "✓" if approved else "⏳"
             preview = content[:80].replace("\n", " ")
-            self.write(Text.assemble(
-                (f"{approval_mark} [{section}] ", "bold cyan"),
+            self.write(RichText.assemble(
+                (f"{mark} [{section}] ", "bold cyan"),
                 (preview, "white"),
+            ))
+
+    def toggle_diff(self) -> bool:
+        """Toggle diff/history mode. Returns True when entering diff mode."""
+        self._diff_mode = not self._diff_mode
+        if not self._diff_mode:
+            self.border_title = "Canvas"
+            self._render_latest(self._latest_data)
+        else:
+            self.border_title = "Canvas [DIFF — Ctrl+D to exit]"
+            self.clear()
+            self.write(RichText("Loading history...", style="dim"))
+        return self._diff_mode
+
+    def update_history(self, history: list[dict]) -> None:
+        """Render full canvas history in diff mode."""
+        self.clear()
+        if not history:
+            self.write(RichText("No canvas history.", style="dim"))
+            return
+        current_section = None
+        for entry in history:
+            section = entry.get("section", "")
+            content = entry.get("content", "")
+            author = entry.get("author_name", "Unknown")
+            ts = (entry.get("created_at") or "")[:16]
+            approved = entry.get("approved_by_arthur", 0)
+            mark = "✓" if approved else "⏳"
+            if section != current_section:
+                current_section = section
+                self.write(RichText(f"\n── {section} ──", style="bold cyan"))
+            preview = content[:120].replace("\n", " ↵ ")
+            self.write(RichText.assemble(
+                (f"  {mark} ", "dim"),
+                (f"[{ts}] ", "dim"),
+                (f"{author}: ", "bold white"),
+                (preview, "white"),
+            ))
+
+
+class ParticipantsPanel(RichLog):
+    """Real-time participants list panel"""
+
+    DEFAULT_CSS = """
+    ParticipantsPanel {
+        border-title-align: left;
+    }
+    """
+
+    def on_mount(self) -> None:
+        self.border_title = "Participants"
+        self.auto_scroll = False
+        self.markup = True
+        self.wrap = True
+        self.write(RichText("Waiting for participants...", style="dim"))
+
+    def update_participants(self, participants: list[dict]) -> None:
+        self.clear()
+        if not participants:
+            self.write(RichText("No participants.", style="dim"))
+            return
+        self.write(RichText(f"  {len(participants)} online", style="dim"))
+        for p in participants:
+            role = p.get("role", "")
+            if role == "king":
+                self.write(RichText("  👑 King", style="bold yellow"))
+            else:
+                name = p.get("display", "?")
+                knight = p.get("knight", "")
+                knight_role = p.get("knight_role", "")
+                if knight:
+                    self.write(RichText.assemble(
+                        ("  🛡 ", "white"),
+                        (name, "bold green"),
+                        (" → ", "dim"),
+                        (knight, "cyan"),
+                        (f" ({knight_role})" if knight_role else "", "dim"),
+                    ))
+                else:
+                    self.write(RichText.assemble(
+                        ("  🛡 ", "white"),
+                        (name, "bold green"),
+                        (" (connecting...)", "dim"),
+                    ))
+
+
+class WhisperPanel(RichLog):
+    """Whisper history panel — shows whispers this user has sent"""
+
+    DEFAULT_CSS = """
+    WhisperPanel {
+        border-title-align: left;
+    }
+    """
+
+    def on_mount(self) -> None:
+        self.border_title = "Whisper History"
+        self.auto_scroll = True
+        self.markup = True
+        self.wrap = True
+        self.write(RichText("No whispers yet. (knight_name: message)", style="dim"))
+
+    def add_sent(self, target: str, content: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.write(RichText.assemble(
+            (f"[{ts}] ", "dim"),
+            (f"→ {target}  ", "bold magenta"),
+            (content, "white"),
+        ))
+
+
+class HumanChatPanel(RichLog):
+    """Human-to-human chat panel (group + 1:1 DM)"""
+
+    DEFAULT_CSS = """
+    HumanChatPanel {
+        border-title-align: left;
+    }
+    """
+
+    def on_mount(self) -> None:
+        self.border_title = "Human Chat  [Ctrl+T: toggle mode | @name: DM]"
+        self.auto_scroll = True
+        self.markup = True
+        self.wrap = True
+        self.write(RichText("Human chat — press Ctrl+T to switch to human mode.", style="dim"))
+
+    def add_message(self, sender: str, content: str, dm_to: str | None = None) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        if dm_to:
+            label = f"[DM] {sender} → {dm_to}"
+            self.write(RichText.assemble(
+                (f"[{ts}] ", "dim"),
+                (f"{label}: ", "bold blue"),
+                (content, "white"),
+            ))
+        else:
+            self.write(RichText.assemble(
+                (f"[{ts}] ", "dim"),
+                (f"{sender}: ", "bold green"),
+                (content, "white"),
             ))
 
 

@@ -19,7 +19,11 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import asyncio
 import json
+import os
+import re
+import shutil
 import subprocess
+import tempfile
 
 import websockets
 
@@ -50,6 +54,13 @@ class ArthurAgent:
         self._approval_event = asyncio.Event()
         self._approval_event.set()   # initialize to no-wait state
         self._approval_result: dict = {}
+        # GitHub integration
+        self._github_repo: str = ""
+        self._github_token: str = ""
+        self._repo: str = ""                      # owner/repo parsed from URL
+        self._work_branch: str = ""               # round-table-{invite_code}
+        self._work_clone_dir: str = ""            # ./round-table-work/{invite_code}/
+        self._auth_remote: str = ""               # https://x-access-token:TOKEN@github.com/owner/repo.git
 
     # ------------------------------------------------------------------
     # Entry point
@@ -80,6 +91,9 @@ class ArthurAgent:
             print(f"[Arthur] Online. Room {self._room_id}. "
                   f"Poll={self.POLL_INTERVAL}s, Briefing={self.BRIEFING_INTERVAL}s", flush=True)
 
+            # Load GitHub config from DB and set up working branch
+            await self._load_github_config()
+
             await asyncio.gather(
                 self._event_poll_loop(),
                 self._briefing_loop(),
@@ -104,6 +118,11 @@ class ArthurAgent:
                     "suggestion": msg.get("suggestion", ""),
                 }
                 self._approval_event.set()
+            elif mtype == "phase_push_request":
+                phase_number = msg.get("phase_number", 1)
+                asyncio.create_task(self._push_phase(phase_number))
+            elif mtype == "github_finalize":
+                asyncio.create_task(self._finalize_github())
 
     async def _event_poll_loop(self):
         while True:
@@ -185,6 +204,7 @@ class ArthurAgent:
         trigger = payload.get("trigger", "")
 
         if trigger == "quest_started":
+            await self._announce_quest(quest_id, payload)
             await self._design_canvas(quest_id, payload)
             return
         else:
@@ -199,6 +219,26 @@ Keep it concise — 2-3 sentences."""
 
         response = await self._call_claude(prompt, focus="Role coordination")
         await self._send_decision(response)
+
+    async def _announce_quest(self, quest_id: int, payload: dict):
+        """Summarize the full quest description and announce it to Knights."""
+        description = payload.get("description", "").strip()
+        title = payload.get("title", "")
+        quest_type = payload.get("type", "")
+        if not description:
+            return
+        prompt = f"""Summarize the following quest description in 2-3 concise sentences for the Knights.
+Focus on: what needs to be done, key constraints or requirements, and the expected output.
+
+Quest type: {quest_type}
+Quest title: {title}
+Full description:
+{description}
+
+Output the summary only."""
+        summary = await self._call_claude(prompt, focus="Quest announcement")
+        if summary:
+            await self._send_decision(f"[Quest Brief] {title}\n\n{summary}")
 
     async def _design_canvas(self, quest_id: int, payload: dict):
         """Design Canvas sections by quest type + assign Knights to each section"""
@@ -319,12 +359,57 @@ Rules:
                 "section": a["section"],
                 "content": f"[{a['owner']}] {a['desc']}\n(pending)",
             }))
+
+        # Draft interface spec and write to Interface section
+        interface_spec = await self._draft_interface_spec(quest_type, title, assignments)
+        if interface_spec:
+            await self._ws.send(json.dumps({
+                "type": "canvas_write",
+                "section": "Interface",
+                "content": interface_spec,
+            }))
+            interface_note = "\n\nShared interface spec written to [Interface] Canvas section — read it before starting work."
+        else:
+            interface_note = ""
+
         await self._send_decision(
             f"[Canvas Design Complete] {title}\n\n"
-            f"Section assignments:\n{lines}\n\n"
+            f"Section assignments:\n{lines}{interface_note}\n\n"
             f"Each Knight should write their work output into the assigned section."
         )
         print(f"[Arthur] Canvas design complete ({quest_type}): {len(assignments)} sections", flush=True)
+
+    async def _draft_interface_spec(self, quest_type: str, title: str, assignments: list) -> str:
+        """Draft a shared interface agreement based on canvas section structure."""
+        if quest_type not in ("coding", "planning"):
+            return ""
+
+        sections_info = "\n".join(
+            f"  - {a['section']} ({a['owner']}): {a['desc']}" for a in assignments
+        )
+
+        if quest_type == "coding":
+            guidance = (
+                "Define: shared data models/types, key function signatures, "
+                "API endpoint paths, and module import boundaries between sections."
+            )
+        else:
+            guidance = (
+                "Define: shared terminology, success metrics, and decision criteria "
+                "that all sections must align on."
+            )
+
+        prompt = f"""Draft a concise interface agreement for Knights working on this quest.
+
+Quest: {title} ({quest_type})
+Canvas sections:
+{sections_info}
+
+{guidance}
+
+Output only the interface spec. Be concrete and specific. 15 lines max."""
+
+        return await self._call_claude(prompt, focus="Interface spec")
 
     async def _handle_conflict(self, quest_id: int, payload: dict):
         context = await self._build_context(quest_id, focus="Role conflict")
@@ -384,6 +469,8 @@ Report the current progress to King and Sponsors:
 3-5 sentences."""
 
         response = await self._call_claude(prompt, focus="Progress briefing")
+        if response and await self._check_quest_completable(quest_id):
+            response += "\n\n[Arthur suggests: All canvas sections appear complete. King can run /quest-done to finish the quest.]"
         await self._send_briefing(response)
 
     async def _handle_canvas_overwrite(self, quest_id: int, payload: dict):
@@ -422,7 +509,35 @@ Briefly summarize the current progress:
 2-3 sentences."""
 
         response = await self._call_claude(prompt, focus="Periodic briefing")
+        if response and await self._check_quest_completable(quest["id"]):
+            if self._work_branch:
+                response += f"\n\n[Arthur suggests: All canvas sections appear complete. King can run /phase-done to push to GitHub, or /quest-done to finish.]"
+            else:
+                response += "\n\n[Arthur suggests: All canvas sections appear complete. King can run /quest-done to finish the quest.]"
         await self._send_briefing(response)
+
+    async def _check_quest_completable(self, quest_id: int) -> bool:
+        """Return True if all canvas sections have been filled with real content."""
+        async with get_db() as db:
+            # Count sections where the latest entry is still a pending placeholder
+            cur = await db.execute(
+                """SELECT COUNT(DISTINCT section) as cnt FROM canvas
+                   WHERE quest_id=? AND id IN (
+                       SELECT MAX(id) FROM canvas WHERE quest_id=? GROUP BY section
+                   ) AND content LIKE '%(pending)%'""",
+                (quest_id, quest_id),
+            )
+            row = await cur.fetchone()
+            pending_sections = row["cnt"] if row else 0
+
+            cur = await db.execute(
+                "SELECT COUNT(DISTINCT section) as cnt FROM canvas WHERE quest_id=?",
+                (quest_id,),
+            )
+            row = await cur.fetchone()
+            total_sections = row["cnt"] if row else 0
+
+        return total_sections > 0 and pending_sections == 0
 
     # ------------------------------------------------------------------
     # Context builder (token optimization: summaries + recent N only)
@@ -505,7 +620,7 @@ Briefly summarize the current progress:
             result = await loop.run_in_executor(
                 None,
                 lambda: subprocess.run(
-                    ["claude", "-p", system_prompt, "--output-format", "text"],
+                    ["claude", "--dangerously-skip-permissions", "-p", system_prompt, "--output-format", "text"],
                     input=prompt,
                     capture_output=True,
                     text=True,
@@ -577,6 +692,221 @@ Principles:
                 "session_id": session_id,
                 "content": content,
             }))
+
+    async def _load_github_config(self):
+        """Read GitHub config from DB and set up working clone + branch."""
+        if not self._room_id:
+            return
+        async with get_db() as db:
+            cur = await db.execute(
+                "SELECT github_repo, github_token FROM room WHERE id=?",
+                (self._room_id,),
+            )
+            row = await cur.fetchone()
+        if not row or not row["github_repo"]:
+            return
+
+        self._github_repo = row["github_repo"]
+        self._github_token = row["github_token"] or ""
+
+        match = re.search(r'github\.com[/:](.+?)(?:\.git)?$', self._github_repo)
+        if not match:
+            print("[Arthur] Invalid github_repo URL — GitHub integration disabled.", flush=True)
+            return
+        self._repo = match.group(1)
+        self._auth_remote = f"https://x-access-token:{self._github_token}@github.com/{self._repo}.git"
+        self._work_branch = f"round-table-{self.invite_code.lower()}"
+        self._work_clone_dir = os.path.join(".", "round-table-work", self.invite_code)
+
+        loop = asyncio.get_event_loop()
+        error = await loop.run_in_executor(None, self._git_setup_clone)
+        if error:
+            await self._send_decision(f"[GitHub] Setup failed: {error}")
+        else:
+            await self._send_decision(
+                f"[GitHub] Working branch '{self._work_branch}' ready.\n"
+                f"Knights: git clone {self._github_repo} and checkout {self._work_branch}"
+            )
+
+    def _git_setup_clone(self) -> str | None:
+        """Blocking: clone repo and create working branch. Returns error string or None."""
+        clone_dir = self._work_clone_dir
+        auth_remote = self._auth_remote
+        branch = self._work_branch
+
+        # Reuse existing clone if present
+        if os.path.isdir(os.path.join(clone_dir, ".git")):
+            print(f"[Arthur] Reusing existing clone at {clone_dir}", flush=True)
+            return None
+
+        os.makedirs(clone_dir, exist_ok=True)
+
+        r = subprocess.run(
+            ["git", "clone", "--depth=1", auth_remote, clone_dir],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        if r.returncode != 0:
+            return f"Clone failed: {r.stderr[:300]}"
+
+        subprocess.run(["git", "-C", clone_dir, "config", "user.email", "arthur@roundtable.ai"], capture_output=True)
+        subprocess.run(["git", "-C", clone_dir, "config", "user.name", "Arthur (Round Table)"], capture_output=True)
+
+        # Create and push working branch
+        subprocess.run(["git", "-C", clone_dir, "checkout", "-b", branch], capture_output=True)
+        r = subprocess.run(
+            ["git", "-C", clone_dir, "push", auth_remote, f"HEAD:{branch}"],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        if r.returncode != 0:
+            return f"Branch push failed: {r.stderr[:300]}"
+        return None
+
+    async def _push_phase(self, phase_number: int):
+        """Export canvas → commit → push working branch. Asks King first."""
+        if not self._work_clone_dir or not self._repo:
+            await self._send_decision("[GitHub] No working branch configured.")
+            return
+
+        approval = await self._request_approval(
+            f"Phase {phase_number} complete.\nPush output to branch '{self._work_branch}'?",
+            context="All assigned canvas sections have been filled.",
+        )
+        if approval.get("decision") != "allow":
+            await self._send_decision(f"[GitHub] Phase {phase_number} push cancelled.")
+            return
+
+        from server.exporter import export_room
+        clone_dir = self._work_clone_dir
+        auth_remote = self._auth_remote
+        branch = self._work_branch
+        room_id = self._room_id
+        phase = phase_number
+
+        # Export canvas to working clone
+        out_base = os.path.join(clone_dir, "round-table-output")
+        await export_room(room_id, out_base)
+
+        loop = asyncio.get_event_loop()
+
+        def _git_push():
+            # Pull latest remote state (ignore errors on first phase)
+            subprocess.run(
+                ["git", "-C", clone_dir, "pull", auth_remote, branch, "--rebase"],
+                capture_output=True,
+            )
+            subprocess.run(["git", "-C", clone_dir, "add", "."], capture_output=True)
+            r = subprocess.run(
+                ["git", "-C", clone_dir, "commit", "-m", f"phase {phase}: canvas output"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            # "nothing to commit" is not an error
+            if r.returncode != 0 and "nothing to commit" not in r.stdout + r.stderr:
+                return f"Commit failed: {r.stderr[:200]}"
+            r = subprocess.run(
+                ["git", "-C", clone_dir, "push", auth_remote, f"HEAD:{branch}"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            if r.returncode != 0:
+                return f"Push failed: {r.stderr[:300]}"
+            return None
+
+        error = await loop.run_in_executor(None, _git_push)
+        if error:
+            await self._send_decision(f"[GitHub] {error}")
+            return
+
+        # Increment phase_number in DB
+        if room_id:
+            async with get_db() as db:
+                await db.execute(
+                    "UPDATE quests SET phase_number = phase_number + 1 WHERE room_id=? AND status='active'",
+                    (room_id,),
+                )
+                await db.commit()
+
+        await self._send_decision(
+            f"[GitHub] Phase {phase_number} pushed to '{branch}'.\n"
+            f"Knights: git pull origin {branch}"
+        )
+        # Broadcast pull notification via server
+        await self._ws.send(json.dumps({
+            "type": "github_pull_notify",
+            "branch": branch,
+            "phase": phase_number,
+        }))
+
+    async def _finalize_github(self):
+        """Final push + PR creation + King selects target branch + merge + cleanup."""
+        if not self._work_clone_dir or not self._repo:
+            return
+
+        # Ask King which branch to merge into (via suggestion field)
+        result = await self._request_approval(
+            f"Session complete. Merge '{self._work_branch}' into which branch?\n"
+            f"Click 'Suggest' and type the target branch name (e.g. main, dev).",
+            context="Type the target branch name in the suggestion field.",
+        )
+        decision = result.get("decision", "deny")
+        target_branch = result.get("suggestion", "").strip() or "main"
+
+        if decision == "deny":
+            await self._send_decision(f"[GitHub] Merge cancelled. Branch '{self._work_branch}' remains open.")
+            return
+
+        env = os.environ.copy()
+        env["GH_TOKEN"] = self._github_token
+        env["GITHUB_TOKEN"] = self._github_token
+        repo = self._repo
+        branch = self._work_branch
+        clone_dir = self._work_clone_dir
+
+        loop = asyncio.get_event_loop()
+
+        def _create_pr():
+            r = subprocess.run(
+                ["gh", "pr", "create",
+                 "--repo", repo,
+                 "--head", branch,
+                 "--base", target_branch,
+                 "--title", "Round Table Session Output",
+                 "--body", f"Automated output from Agents of the Round Table.\nBranch: `{branch}`"],
+                env=env, capture_output=True, text=True, encoding="utf-8",
+            )
+            if r.returncode != 0:
+                return None, None, f"PR create failed: {r.stderr[:300]}"
+            pr_url = r.stdout.strip()
+            pr_num = pr_url.rstrip("/").split("/")[-1]
+            return pr_url, pr_num, None
+
+        pr_url, pr_num, error = await loop.run_in_executor(None, _create_pr)
+        if error:
+            await self._send_decision(f"[GitHub] {error}")
+            return
+
+        # Ask King to approve merge
+        merge_result = await self._request_approval(
+            f"PR created: {pr_url}\nMerge into '{target_branch}'?",
+            context="Click Allow to merge and delete the working branch.",
+        )
+        if merge_result.get("decision") != "allow":
+            await self._send_decision(f"[GitHub] PR left open: {pr_url}")
+            return
+
+        def _do_merge():
+            r = subprocess.run(
+                ["gh", "pr", "merge", pr_num, "--repo", repo,
+                 "--merge", "--delete-branch"],
+                env=env, capture_output=True, text=True, encoding="utf-8",
+            )
+            return r.returncode == 0, r.stderr[:200]
+
+        ok, stderr = await loop.run_in_executor(None, _do_merge)
+        if ok:
+            await self._send_decision(f"[GitHub] PR #{pr_num} merged into '{target_branch}'. Working branch deleted.")
+            # Clean up local clone
+            loop.run_in_executor(None, lambda: shutil.rmtree(clone_dir, ignore_errors=True))
+        else:
+            await self._send_decision(f"[GitHub] Merge failed: {stderr}")
 
 
 # ---------------------------------------------------------------------------

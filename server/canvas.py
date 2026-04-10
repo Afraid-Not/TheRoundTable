@@ -64,3 +64,41 @@ async def approve_canvas_entry(canvas_id: int):
             (canvas_id,),
         )
         await db.commit()
+
+
+async def get_canvas_history(quest_id: int) -> list[dict]:
+    """Return full canvas history with author labels (for diff view)"""
+    async with get_db() as db:
+        cur = await db.execute(
+            """SELECT c.section, c.content, c.approved_by_arthur, c.created_at,
+                      COALESCE(p.knight_name, p.sponsor_name, 'Unknown') as author_name
+               FROM canvas c
+               LEFT JOIN participants p ON c.author_id = p.id
+               WHERE c.quest_id = ?
+               ORDER BY c.id""",
+            (quest_id,),
+        )
+        rows = await cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+async def get_section_owner(quest_id: int, section: str) -> str | None:
+    """Return the assigned Knight owner of a section from Arthur's placeholder.
+    Arthur writes placeholders in the format: '[KnightName] description\\n(pending)'
+    """
+    async with get_db() as db:
+        cur = await db.execute(
+            """SELECT content FROM canvas
+               WHERE quest_id = ? AND section = ? AND approved_by_arthur = 1
+               ORDER BY id ASC LIMIT 1""",
+            (quest_id, section),
+        )
+        row = await cur.fetchone()
+    if not row:
+        return None
+    content = row["content"]
+    if content.startswith("["):
+        end = content.find("]")
+        if end > 0:
+            return content[1:end]
+    return None

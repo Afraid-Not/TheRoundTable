@@ -6,6 +6,7 @@ rdt join CODE         Join a room (Sponsor + Knight)
 """
 
 import argparse
+import os
 import re
 import sys
 import subprocess
@@ -47,6 +48,28 @@ def _kill(*procs: subprocess.Popen) -> None:
 # rdt king
 # ---------------------------------------------------------------------------
 
+def _resolve_github_token(repo: str) -> str:
+    """Detect GitHub token: gh CLI → GITHUB_TOKEN env → manual PAT input."""
+    import os
+    # Try gh CLI
+    try:
+        r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            print("  GitHub: authenticated via gh CLI", flush=True)
+            return r.stdout.strip()
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+    # Try env var
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if token:
+        print("  GitHub: using GITHUB_TOKEN env var", flush=True)
+        return token
+    # Ask user
+    print(f"  GitHub repo: {repo}")
+    token = input("  GitHub PAT (or set GITHUB_TOKEN env): ").strip()
+    return token
+
+
 def cmd_king(args) -> int:
     # If --host contains a port, split it (e.g. 100.85.30.48:8000 → host + port)
     host = args.host
@@ -56,9 +79,21 @@ def cmd_king(args) -> int:
         if maybe_port.isdigit():
             port = int(maybe_port)
 
+    # Resolve GitHub auth if --repo given
+    github_token = ""
+    if args.repo:
+        github_token = _resolve_github_token(args.repo)
+        if not github_token:
+            print("Warning: no GitHub token found — repo integration disabled.", file=sys.stderr)
+            args.repo = None
+
     # 1) Start server — read invite code from stdout
+    server_cmd = [sys.executable, "-u", "-m", "server.main",
+                  "--name", args.name, "--host", host, "--port", str(port), "--output", args.output]
+    if args.repo:
+        server_cmd += ["--github-repo", args.repo, "--github-token", github_token]
     server_proc = subprocess.Popen(
-        [sys.executable, "-u", "-m", "server.main", "--name", args.name, "--host", host, "--port", str(port)],
+        server_cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -144,6 +179,65 @@ def cmd_king(args) -> int:
 # rdt join
 # ---------------------------------------------------------------------------
 
+def _normalize_github_url(url: str) -> str:
+    url = url.strip().rstrip("/")
+    url = url.replace("git@github.com:", "https://github.com/")
+    url = re.sub(r'https://[^@]+@github\.com', 'https://github.com', url)
+    url = url.removesuffix(".git")
+    return url.lower()
+
+
+def _check_or_clone_repo(github_repo: str) -> str | None:
+    """Check if CWD is synced with github_repo; offer to clone if not. Returns local path or None."""
+    import os
+    cwd = os.getcwd()
+    normalized_repo = _normalize_github_url(github_repo)
+
+    # Is CWD a git repo?
+    r = subprocess.run(["git", "rev-parse", "--show-toplevel"],
+                       capture_output=True, text=True, cwd=cwd)
+    if r.returncode == 0:
+        repo_root = r.stdout.strip()
+        r2 = subprocess.run(["git", "remote", "get-url", "origin"],
+                             capture_output=True, text=True, cwd=repo_root)
+        if r2.returncode == 0 and _normalize_github_url(r2.stdout.strip()) == normalized_repo:
+            # Check sync status with default branch
+            subprocess.run(["git", "fetch", "--quiet"], capture_output=True, cwd=repo_root)
+            r3 = subprocess.run(["git", "status", "-sb"],
+                                 capture_output=True, text=True, cwd=repo_root)
+            status = r3.stdout.strip()
+            is_behind = "behind" in status
+            has_changes = len(status.splitlines()) > 1
+
+            if not is_behind and not has_changes:
+                print(f"  ✓ Repo synced: {repo_root}", flush=True)
+                return repo_root
+
+            print(f"  Repo found at: {repo_root}")
+            if is_behind:
+                print("  (behind remote — needs pull)")
+            if has_changes:
+                print("  (has local changes)")
+            ans = input("  Pull to sync? (Y/N): ").strip().upper()
+            if ans == "Y":
+                subprocess.run(["git", "pull"], cwd=repo_root)
+            return repo_root
+
+    # Not synced — offer to clone
+    print(f"\n  Connected repo: {github_repo}")
+    print(f"  Current dir:    {cwd}")
+    ans = input("  Clone repo here? (Y/N): ").strip().upper()
+    if ans == "Y":
+        r = subprocess.run(["git", "clone", github_repo, "."],
+                           capture_output=True, text=True, cwd=cwd)
+        if r.returncode == 0:
+            print("  ✓ Cloned successfully.", flush=True)
+            return cwd
+        else:
+            print(f"  Clone failed: {r.stderr[:200]}", file=sys.stderr)
+    return None
+
+
 def cmd_join(args) -> int:
     # Search for knight.yaml
     knight_yaml = args.knight or _find_knight_yaml()
@@ -159,6 +253,21 @@ def cmd_join(args) -> int:
     server = args.server
     if not server.startswith("ws://") and not server.startswith("wss://"):
         server = f"ws://{server}"
+
+    # Fetch room info (including github_repo) before starting TUI
+    local_repo_path: str | None = None
+    try:
+        import urllib.request as _urlreq, json as _json
+        http_base = server.replace("ws://", "http://").replace("wss://", "https://")
+        with _urlreq.urlopen(f"{http_base}/rooms/{args.code}", timeout=5) as resp:
+            room_data = _json.loads(resp.read())
+        github_repo = room_data.get("github_repo") or ""
+        if github_repo:
+            print(f"\n  Room has GitHub repo connected: {github_repo}")
+            local_repo_path = _check_or_clone_repo(github_repo)
+            print()
+    except Exception:
+        pass  # server not yet up or no github_repo — proceed normally
 
     from client.knight import KnightConfig
     from client.tui.app import RoundTableApp
@@ -177,7 +286,7 @@ def cmd_join(args) -> int:
     knight_proc_holder: list[subprocess.Popen | None] = [None]
 
     def start_knight(final_name: str, final_role: str, final_personality: str) -> None:
-        knight_proc_holder[0] = subprocess.Popen([
+        cmd = [
             sys.executable, "-m", "client.knight",
             "--server", server,
             "--invite", args.code,
@@ -186,7 +295,10 @@ def cmd_join(args) -> int:
             "--knight-role", final_role,
             "--knight-personality", final_personality,
             "--sponsor", args.sponsor,
-        ])
+        ]
+        if local_repo_path:
+            cmd += ["--repo-path", local_repo_path]
+        knight_proc_holder[0] = subprocess.Popen(cmd)
 
     app = RoundTableApp(
         server_url=server,
@@ -211,10 +323,17 @@ def cmd_join(args) -> int:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    from importlib.metadata import version as _pkg_version, PackageNotFoundError
+    try:
+        _version = _pkg_version("agents-of-the-round-table")
+    except PackageNotFoundError:
+        _version = "dev"
+
     parser = argparse.ArgumentParser(
         prog="rdt",
         description="Agents of the Round Table",
     )
+    parser.add_argument("--version", "-V", action="version", version=f"rdt {_version}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     # rdt king
@@ -225,6 +344,14 @@ def main() -> None:
     king_p.add_argument(
         "--briefing-interval", type=int, default=300,
         metavar="SEC", help="Arthur periodic briefing interval in seconds (default: 300)",
+    )
+    king_p.add_argument(
+        "--output", "-o", default="./output",
+        metavar="DIR", help="Output directory for exported files (default: ./output)",
+    )
+    king_p.add_argument(
+        "--repo", default=None,
+        metavar="GITHUB_URL", help="GitHub repo to connect (e.g. https://github.com/owner/repo)",
     )
 
     # rdt join CODE
