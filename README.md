@@ -1,0 +1,222 @@
+# Agents of the Round Table
+
+> Multi-user AI agent collaboration tool
+
+Human Sponsors bring their own AI Knights to the round table.
+The King issues a quest, and the Knights autonomously divide roles, form mini-teams, and produce real output — code, plans, documents.
+Sponsors guide their Knights privately via Whisper. Arthur supervises everything and reports to the King.
+
+---
+
+## Core Philosophy
+
+> "The platform takes nothing"
+
+- **No API key required** — every participant uses their own Claude Code Plan
+- **Server is a relay only** — no AI calls, just message routing and logging
+- **Each pays their own way** — King pays for Arthur, Sponsors pay for their Knights
+- **Output stays local** — on dissolution, everything is exported to the King's machine
+
+---
+
+## Roles
+
+| Role           | Description                                                                     |
+| -------------- | ------------------------------------------------------------------------------- |
+| 👑 **King**    | Hosts the room. Issues quests, oversees via Arthur. Has no Knight of their own. |
+| 🧑 **Sponsor** | Human participant. Designs a Knight and steers it via private Whisper messages. |
+| ⚔️ **Knight**  | Sponsor's AI agent. Does the actual work at the round table.                    |
+| 🏰 **Arthur**  | Supervisor AI powered by the King's Claude Code. One instance per session.      |
+
+---
+
+## How It Works
+
+```
+1. King starts a room → invite code is generated
+2. Sponsors join with their knight.yaml
+3. King issues a quest + picks a type (coding / planning / research / writing)
+4. Arthur designs the Canvas structure and approves role assignments
+5. Knights form mini-teams and start working in parallel
+   ├── Chat Session: Knights discuss and debate
+   └── Work Session: each Knight works independently
+6. Sponsors whisper private instructions to their Knight at any time
+7. Arthur intervenes on key events and delivers periodic progress briefings
+8. Output accumulates in the shared Canvas
+9. King dissolves the room → full log + Canvas exported as JSON/Markdown
+```
+
+---
+
+## Requirements
+
+- Python 3.11+
+- Claude Code (Pro plan or above) — one per participant
+  - King: runs Arthur
+  - Sponsor: runs their Knight
+
+---
+
+## Installation
+
+```bash
+git clone https://github.com/your-org/agents-of-the-round-table.git
+cd agents-of-the-round-table
+pip install -e .
+```
+
+---
+
+## Usage
+
+### King — start a room
+
+```bash
+rdt king
+rdt king --name "My Room"
+rdt king --name "My Room" --port 9000
+
+# External access (e.g. Tailscale)
+rdt king --host 100.85.30.48
+```
+
+On startup:
+
+```
+  Room : My Room
+  Code : A3F8C21D
+  LAN  : ws://192.168.x.x:8000
+  Join : rdt join A3F8C21D --server 192.168.x.x:8000
+```
+
+The invite code is also saved to `.room` in the working directory.
+
+### Sponsor — join a room
+
+```bash
+rdt join A3F8C21D                                      # localhost:8000
+rdt join A3F8C21D --server 192.168.x.x:8000            # LAN
+rdt join A3F8C21D --server 100.x.x.x:8000           # Tailscale
+rdt join A3F8C21D --server 192.168.x.x:8000 --knight path/to/knight.yaml
+```
+
+`knight.yaml` is auto-detected from `./knight.yaml` or `./config/knight_template.yaml`.
+
+### Knight configuration
+
+```yaml
+# knight.yaml
+name: "Merlin"
+role: "Backend Architect"
+personality: "Logical and concise. Always analyzes trade-offs."
+```
+
+---
+
+## TUI
+
+Default view shows only the **Round Table** chat. Arthur and Canvas panels are hidden until needed.
+
+```
+Arthur              ← Ctrl+A to toggle
+────────────────────
+Round Table         ← always visible
+────────────────────
+Canvas              ← Ctrl+K to toggle
+────────────────────
+[Approval Panel]    ← King only, appears when Arthur needs a decision
+────────────────────
+> _
+```
+
+| Shortcut | Action                          |
+| -------- | ------------------------------- |
+| `Ctrl+A` | Toggle Arthur briefing panel    |
+| `Ctrl+K` | Toggle Canvas panel             |
+| `Ctrl+B` | Request Arthur briefing         |
+| `Ctrl+I` | Copy invite code to clipboard   |
+| `Ctrl+P` | Paste from clipboard into input |
+| `Ctrl+Q` | Quit                            |
+
+### King commands
+
+```
+/quest coding Build a REST API: CRUD for users and posts   30m
+/quest planning Q3 product strategy: expand to enterprise
+/quest research Competitor analysis: top 5 AI coding tools
+/quest writing  Technical blog: how we built this
+/dissolve
+```
+
+### Sponsor — Whisper to your Knight
+
+```
+knight_name: your private instruction here
+```
+
+---
+
+## Approval System
+
+When Arthur needs King input (role assignments, conflict resolution), it pauses all agents and surfaces an approval panel at the bottom of the King's screen:
+
+```
+⚡ Approval Required — King's Decision
+────────────────────────────────────────
+Arthur proposes: assign Merlin → /src/api.py, Lancelot → /src/db.py
+
+  [ ✓ Allow ]  [ ✗ Deny ]  [ ◎ Suggest ]
+```
+
+- **Allow** — Arthur proceeds as proposed
+- **Deny** — Arthur discards the plan
+- **Suggest** — King types a modification; Arthur adjusts and re-applies
+
+All agents resume automatically once the King decides.
+
+---
+
+## Canvas
+
+Shared output space, backed by SQLite. Append-only — overwrites need Arthur approval.
+
+| Quest Type | Canvas Structure                            |
+| ---------- | ------------------------------------------- |
+| `coding`   | File tree + per-module sections + ownership |
+| `planning` | Goals / Strategy / Action plan / Risks      |
+| `research` | Per-topic findings + sources + synthesis    |
+| `writing`  | TOC + per-chapter sections                  |
+
+---
+
+## Output (on dissolution)
+
+```
+output/{invite_code}/
+  quest_{id}/
+    canvas.md         — Canvas content by section (Markdown)
+    conversation.md   — Full conversation log (Markdown)
+    summary.json      — Metadata + Canvas as JSON
+    code/             — coding quests: actual file structure
+      src/main.py
+      src/api.py
+```
+
+---
+
+## Tech Stack
+
+| Layer      | Choice                      |
+| ---------- | --------------------------- |
+| Backend    | FastAPI + WebSocket         |
+| Database   | SQLite (WAL, aiosqlite)     |
+| TUI        | Textual                     |
+| AI runtime | Claude CLI subprocess       |
+| AI cost    | Each participant's own Plan |
+| Server AI  | None                        |
+
+---
+
+## License
+
+MIT
