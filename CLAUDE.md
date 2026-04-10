@@ -334,8 +334,26 @@ Runtime reads it via `importlib.metadata.version("agents-of-the-round-table")`.
 To release a new version:
 
 1. Update `version` in `pyproject.toml`
-2. Update `CHANGELOG.md`
-3. Commit and tag: `git tag v0.x.x`
+2. Add entry to `CHANGELOG.md`
+3. Commit: `git commit -m "chore: release vx.x.x"`
+4. Tag: `git tag vx.x.x && git push origin vx.x.x`
+5. Merge `dev` → `main` via PR
+
+---
+
+## Branch Strategy
+
+| Branch        | Purpose                                     |
+| ------------- | ------------------------------------------- |
+| `main`        | Stable releases only — tagged with `vx.x.x` |
+| `dev`         | Default branch — active development         |
+| `feature/xxx` | Individual features — PR into `dev`         |
+
+Workflow:
+
+```
+feature/xxx  →  dev  →  (release)  →  main  [tag vx.x.x]
+```
 
 ---
 

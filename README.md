@@ -246,6 +246,20 @@ output/{invite_code}/
 
 ---
 
+## Contributing
+
+| Branch        | Purpose                                     |
+| ------------- | ------------------------------------------- |
+| `main`        | Stable releases only — tagged with `vx.x.x` |
+| `dev`         | Default branch — active development         |
+| `feature/xxx` | Individual features — PR into `dev`         |
+
+```
+feature/xxx  →  dev  →  (release)  →  main  [tag vx.x.x]
+```
+
+---
+
 ## License
 
 MIT
