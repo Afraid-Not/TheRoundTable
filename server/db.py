@@ -22,6 +22,9 @@ async def init_db():
         # migrate existing DB
         for stmt in [
             "ALTER TABLE quests ADD COLUMN time_limit_seconds INTEGER DEFAULT NULL",
+            "ALTER TABLE room ADD COLUMN github_repo TEXT DEFAULT NULL",
+            "ALTER TABLE room ADD COLUMN github_token TEXT DEFAULT NULL",
+            "ALTER TABLE quests ADD COLUMN phase_number INTEGER DEFAULT 1",
         ]:
             try:
                 await db.execute(stmt)

@@ -12,12 +12,13 @@ ApprovalPanel    — King approval request
 
 from datetime import datetime
 
+from rich.text import Text as RichText
+
 from textual.app import ComposeResult
 from textual.containers import Horizontal
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Button, Input, RichLog, Static
-from rich.text import Text
 
 
 class ArthurPanel(RichLog):
@@ -34,11 +35,15 @@ class ArthurPanel(RichLog):
         self.auto_scroll = True
         self.markup = True
         self.highlight = True
+        self.wrap = True
 
     def add_message(self, sender: str, content: str, style: str = "yellow") -> None:
-        self.write(Text(f"[{sender}]", style=f"bold {style}"))
-        for line in content.splitlines():
-            self.write(Text(f"  {line}", style=style))
+        ts = datetime.now().strftime("%H:%M")
+        self.write(RichText.assemble(
+            (f"[{ts}] ", "dim"),
+            (f"[{sender}] ", f"bold {style}"),
+            (content, style),
+        ))
 
 
 class ChatPanel(RichLog):
@@ -60,12 +65,16 @@ class ChatPanel(RichLog):
         self.border_title = "Round Table"
         self.auto_scroll = True
         self.markup = True
+        self.wrap = True
 
     def add_message(self, sender: str, content: str, style: str = "white") -> None:
         color = self.SENDER_COLORS.get(sender, style)
-        self.write(Text(f"[{sender}]", style=f"bold {color}"))
-        for line in content.splitlines():
-            self.write(Text(f"  {line}", style=color))
+        ts = datetime.now().strftime("%H:%M")
+        self.write(RichText.assemble(
+            (f"[{ts}] ", "dim"),
+            (f"[{sender}] ", f"bold {color}"),
+            (content, color),
+        ))
 
 
 class CanvasPanel(RichLog):
@@ -86,7 +95,8 @@ class CanvasPanel(RichLog):
         self.border_title = "Canvas"
         self.auto_scroll = True
         self.markup = True
-        self.write(Text("Canvas is empty. Issue a quest to get started.", style="dim"))
+        self.wrap = True
+        self.write(RichText("Canvas is empty. Issue a quest to get started.", style="dim"))
 
     def update_canvas(self, canvas_data: list[dict]) -> None:
         self._latest_data = canvas_data
@@ -96,7 +106,7 @@ class CanvasPanel(RichLog):
     def _render_latest(self, canvas_data: list[dict]) -> None:
         self.clear()
         if not canvas_data:
-            self.write(Text("Canvas is empty.", style="dim"))
+            self.write(RichText("Canvas is empty.", style="dim"))
             return
         for entry in canvas_data:
             section = entry.get("section", "")
@@ -104,7 +114,7 @@ class CanvasPanel(RichLog):
             approved = entry.get("approved_by_arthur", 0)
             mark = "✓" if approved else "⏳"
             preview = content[:80].replace("\n", " ")
-            self.write(Text.assemble(
+            self.write(RichText.assemble(
                 (f"{mark} [{section}] ", "bold cyan"),
                 (preview, "white"),
             ))
@@ -118,14 +128,14 @@ class CanvasPanel(RichLog):
         else:
             self.border_title = "Canvas [DIFF — Ctrl+D to exit]"
             self.clear()
-            self.write(Text("Loading history...", style="dim"))
+            self.write(RichText("Loading history...", style="dim"))
         return self._diff_mode
 
     def update_history(self, history: list[dict]) -> None:
         """Render full canvas history in diff mode."""
         self.clear()
         if not history:
-            self.write(Text("No canvas history.", style="dim"))
+            self.write(RichText("No canvas history.", style="dim"))
             return
         current_section = None
         for entry in history:
@@ -137,9 +147,9 @@ class CanvasPanel(RichLog):
             mark = "✓" if approved else "⏳"
             if section != current_section:
                 current_section = section
-                self.write(Text(f"\n── {section} ──", style="bold cyan"))
+                self.write(RichText(f"\n── {section} ──", style="bold cyan"))
             preview = content[:120].replace("\n", " ↵ ")
-            self.write(Text.assemble(
+            self.write(RichText.assemble(
                 (f"  {mark} ", "dim"),
                 (f"[{ts}] ", "dim"),
                 (f"{author}: ", "bold white"),
@@ -160,24 +170,25 @@ class ParticipantsPanel(RichLog):
         self.border_title = "Participants"
         self.auto_scroll = False
         self.markup = True
-        self.write(Text("Waiting for participants...", style="dim"))
+        self.wrap = True
+        self.write(RichText("Waiting for participants...", style="dim"))
 
     def update_participants(self, participants: list[dict]) -> None:
         self.clear()
         if not participants:
-            self.write(Text("No participants.", style="dim"))
+            self.write(RichText("No participants.", style="dim"))
             return
-        self.write(Text(f"  {len(participants)} online", style="dim"))
+        self.write(RichText(f"  {len(participants)} online", style="dim"))
         for p in participants:
             role = p.get("role", "")
             if role == "king":
-                self.write(Text("  👑 King", style="bold yellow"))
+                self.write(RichText("  👑 King", style="bold yellow"))
             else:
                 name = p.get("display", "?")
                 knight = p.get("knight", "")
                 knight_role = p.get("knight_role", "")
                 if knight:
-                    self.write(Text.assemble(
+                    self.write(RichText.assemble(
                         ("  🛡 ", "white"),
                         (name, "bold green"),
                         (" → ", "dim"),
@@ -185,7 +196,7 @@ class ParticipantsPanel(RichLog):
                         (f" ({knight_role})" if knight_role else "", "dim"),
                     ))
                 else:
-                    self.write(Text.assemble(
+                    self.write(RichText.assemble(
                         ("  🛡 ", "white"),
                         (name, "bold green"),
                         (" (connecting...)", "dim"),
@@ -205,11 +216,12 @@ class WhisperPanel(RichLog):
         self.border_title = "Whisper History"
         self.auto_scroll = True
         self.markup = True
-        self.write(Text("No whispers yet. (knight_name: message)", style="dim"))
+        self.wrap = True
+        self.write(RichText("No whispers yet. (knight_name: message)", style="dim"))
 
     def add_sent(self, target: str, content: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
-        self.write(Text.assemble(
+        self.write(RichText.assemble(
             (f"[{ts}] ", "dim"),
             (f"→ {target}  ", "bold magenta"),
             (content, "white"),
@@ -229,19 +241,20 @@ class HumanChatPanel(RichLog):
         self.border_title = "Human Chat  [Ctrl+T: toggle mode | @name: DM]"
         self.auto_scroll = True
         self.markup = True
-        self.write(Text("Human chat — press Ctrl+T to switch to human mode.", style="dim"))
+        self.wrap = True
+        self.write(RichText("Human chat — press Ctrl+T to switch to human mode.", style="dim"))
 
     def add_message(self, sender: str, content: str, dm_to: str | None = None) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
         if dm_to:
             label = f"[DM] {sender} → {dm_to}"
-            self.write(Text.assemble(
+            self.write(RichText.assemble(
                 (f"[{ts}] ", "dim"),
                 (f"{label}: ", "bold blue"),
                 (content, "white"),
             ))
         else:
-            self.write(Text.assemble(
+            self.write(RichText.assemble(
                 (f"[{ts}] ", "dim"),
                 (f"{sender}: ", "bold green"),
                 (content, "white"),

@@ -63,6 +63,12 @@ class KnightAgent:
     _respond_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _assigned_sections: list[str] = field(default_factory=list, repr=False)
     _paused: bool = field(default=False, repr=False)
+    _interface_spec: str = field(default="", repr=False)
+    _interface_fetched: bool = field(default=False, repr=False)
+    _canvas_event: asyncio.Event | None = field(default=None, repr=False)
+    _github_repo: str = field(default="", repr=False)
+    _repo_path: str = field(default="", repr=False)   # local clone path (set via --repo-path)
+    _pending_pull: str = field(default="", repr=False) # git pull command to inject before next response
 
     # Response debounce wait time (seconds) — respond only once when messages arrive in rapid succession
     DEBOUNCE_SECONDS: float = 2.5
@@ -99,6 +105,33 @@ class KnightAgent:
         msg_type = msg.get("type")
         sender = msg.get("from", "")
         content = msg.get("content", "")
+
+        if msg_type == "github_pull_notify":
+            branch = msg.get("branch", "")
+            phase = msg.get("phase", 1)
+            if branch:
+                pull_cmd = f"git -C {self._repo_path} pull origin {branch}" if self._repo_path else f"git pull origin {branch}"
+                self._pending_pull = pull_cmd
+                self._history.append({"role": "SYSTEM", "content": f"[GitHub] Phase {phase} pushed. Run: {pull_cmd}"})
+                self._schedule_response(delay=1.0)
+            return
+
+        if msg_type == "room_info":
+            self._github_repo = msg.get("github_repo", "")
+            if self._github_repo:
+                print(f"[{self.config.name}] GitHub repo: {self._github_repo}", flush=True)
+            return
+
+        if msg_type == "canvas_history":
+            history = msg.get("history", [])
+            # find latest Interface section entry
+            for entry in reversed(history):
+                if entry.get("section") == "Interface":
+                    self._interface_spec = entry.get("content", "")
+                    break
+            if self._canvas_event:
+                self._canvas_event.set()
+            return
 
         # server sends assigned sections on connect
         if msg_type == "canvas_assigned":
@@ -186,7 +219,26 @@ class KnightAgent:
     # Claude invocation and response sending
     # ------------------------------------------------------------------
 
+    async def _fetch_interface_spec(self):
+        """Fetch the Interface Canvas section from the server (once)."""
+        if self._interface_fetched:
+            return
+        self._interface_fetched = True
+        self._canvas_event = asyncio.Event()
+        await self._ws.send(json.dumps({"type": "canvas_history_request"}))
+        try:
+            await asyncio.wait_for(self._canvas_event.wait(), timeout=8.0)
+        except asyncio.TimeoutError:
+            pass
+        self._canvas_event = None
+        if self._interface_spec:
+            print(f"[{self.config.name}] Interface spec loaded ({len(self._interface_spec)} chars)", flush=True)
+
     async def _generate_and_send(self):
+        # fetch interface spec before first work if sections are assigned
+        if self._assigned_sections and not self._interface_fetched:
+            await self._fetch_interface_spec()
+
         context = self._build_context()
         response = await self._call_claude(context)
         if response and response.strip():
@@ -212,12 +264,17 @@ class KnightAgent:
             whisper_block = "\n".join(self._pending_whispers) + "\n\n"
             self._pending_whispers.clear()
 
+        pull_block = ""
+        if self._pending_pull:
+            pull_block = f"[Action required] Run this command before responding: {self._pending_pull}\n\n"
+            self._pending_pull = ""
+
         recent = self._history[-self.HISTORY_WINDOW:]
         history_block = "\n".join(
             f"{m['role']}: {m['content']}" for m in recent
         )
 
-        return f"""{whisper_block}=== Round Table Conversation ===
+        return f"""{pull_block}{whisper_block}=== Round Table Conversation ===
 {history_block}
 
 === Instructions ===
@@ -231,7 +288,7 @@ Output the statement only. No name prefix."""
             response = await loop.run_in_executor(
                 None,
                 lambda: subprocess.run(
-                    ["claude", "-p", system_prompt, "--output-format", "text"],
+                    ["claude", "--dangerously-skip-permissions", "-p", system_prompt, "--output-format", "text"],
                     input=context,
                     capture_output=True,
                     text=True,
@@ -250,12 +307,29 @@ Output the statement only. No name prefix."""
     def _build_system_prompt(self) -> str:
         assigned = ""
         if self._assigned_sections:
-            assigned = f"\nAssigned files:\n" + "\n".join(f"  - {s}" for s in self._assigned_sections)
-            assigned += "\nWhen writing code, output content appropriate for the assigned files."
+            assigned = f"\nAssigned sections:\n" + "\n".join(f"  - {s}" for s in self._assigned_sections)
+            assigned += "\nWrite content appropriate for your assigned sections only."
+
+        interface_block = ""
+        if self._interface_spec:
+            interface_block = f"\n\nShared Interface Agreement (must follow when writing):\n{self._interface_spec}"
+
+        repo_block = ""
+        if self._repo_path:
+            repo_block = (
+                f"\n\nLocal Repository: {self._repo_path}\n"
+                "The project repo is cloned here. Read existing code directly from this path.\n"
+                "When you receive a pull notification, run the provided git pull command before working."
+            )
+        elif self._github_repo:
+            repo_block = (
+                f"\n\nGitHub Repository: {self._github_repo}\n"
+                "Read files with: gh api repos/OWNER/REPO/contents/PATH --jq '.content' | base64 -d"
+            )
 
         return f"""You are "{self.config.name}".
 Role: {self.config.role}
-Personality: {self.config.personality}{assigned}
+Personality: {self.config.personality}{assigned}{interface_block}{repo_block}
 
 You are a participant in an "Agents of the Round Table" collaborative session.
 Collaborate with other Knights to complete the quest issued by the King.
@@ -265,7 +339,9 @@ Rules:
 - Be concise and to the point (3 sentences or fewer)
 - Respect other Knights' opinions while maintaining an independent perspective
 - Follow Arthur's instructions
-- Naturally incorporate any Whisper directives from your Sponsor"""
+- Naturally incorporate any Whisper directives from your Sponsor
+- When writing code or content, strictly follow the Shared Interface Agreement above
+- Use the GitHub repository above to read existing code before writing new code"""
 
 
 # ---------------------------------------------------------------------------
@@ -282,6 +358,7 @@ async def main():
     parser.add_argument("--knight-name", default=None, help="Override knight name from yaml")
     parser.add_argument("--knight-role", default=None, help="Override knight role from yaml")
     parser.add_argument("--knight-personality", default=None, help="Override knight personality from yaml")
+    parser.add_argument("--repo-path", default="", help="Local path to cloned GitHub repo")
     args = parser.parse_args()
 
     config = KnightConfig.from_yaml(args.knight)
@@ -298,6 +375,8 @@ async def main():
         invite_code=args.invite,
         sponsor_name=args.sponsor,
     )
+    if args.repo_path:
+        agent._repo_path = args.repo_path
     await agent.run()
 
 

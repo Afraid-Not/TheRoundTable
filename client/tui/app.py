@@ -26,7 +26,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
-from textual.widgets import Button, Footer, Header, Input, Label, RichLog, Rule, Static
+from textual.widgets import Button, Header, Input, Label, RichLog, Rule, Static
 
 from client.tui.widgets import (
     ApprovalPanel, ArthurPanel, CanvasPanel, ChatPanel,
@@ -163,13 +163,14 @@ class RoundTableApp(App):
     #lbl-whisper      { color: $warning; }
     #lbl-participants { color: $primary; }
 
-    /* panels — no border */
+    /* panels — no border, no scrollbar */
     #arthur-panel, #chat-panel, #canvas-panel,
     #human-chat-panel, #whisper-panel, #participants-panel {
         border: none;
         padding: 0 1;
         height: 1fr;
         background: transparent;
+        scrollbar-size: 0 0;
     }
 
     /* divider */
@@ -209,18 +210,19 @@ class RoundTableApp(App):
     """
 
     BINDINGS = [
-        Binding("ctrl+q", "quit", "Quit"),
-        Binding("ctrl+a", "toggle_arthur", "Arthur"),
-        Binding("ctrl+k", "toggle_canvas", "Canvas"),
-        Binding("ctrl+d", "toggle_canvas_diff", "Diff"),
-        Binding("ctrl+h", "toggle_human_chat", "HChat"),
-        Binding("ctrl+w", "toggle_whisper", "Whisper"),
-        Binding("ctrl+u", "toggle_participants", "Users"),
-        Binding("ctrl+t", "toggle_input_mode", "Mode"),
-        Binding("ctrl+b", "request_briefing", "Briefing"),
-        Binding("ctrl+i", "copy_invite", "Copy Code"),
-        Binding("ctrl+p", "paste_clipboard", "Paste"),
-        Binding("f1", "help", "Help"),
+        Binding("ctrl+c", "maybe_quit", "Quit", priority=True, show=False),
+        Binding("ctrl+q", "quit", "Quit", priority=True, show=False),
+        Binding("ctrl+a", "toggle_arthur", "Arthur", priority=True, show=False),
+        Binding("ctrl+k", "toggle_canvas", "Canvas", priority=True, show=False),
+        Binding("ctrl+d", "toggle_canvas_diff", "Diff", priority=True, show=False),
+        Binding("ctrl+h", "toggle_human_chat", "HChat", priority=True, show=False),
+        Binding("ctrl+w", "toggle_whisper", "Whisper", priority=True, show=False),
+        Binding("ctrl+u", "toggle_participants", "Users", priority=True, show=False),
+        Binding("ctrl+t", "toggle_input_mode", "Mode", priority=True, show=False),
+        Binding("ctrl+b", "request_briefing", "Briefing", priority=True, show=False),
+        Binding("ctrl+e", "copy_invite", "Copy Code", priority=True, show=False),
+        Binding("ctrl+p", "paste_clipboard", "Paste", priority=True, show=False),
+        Binding("f1", "help", "Help", priority=True, show=False),
     ]
 
     def __init__(
@@ -244,6 +246,7 @@ class RoundTableApp(App):
         self._ws = None
         self._ws_task: asyncio.Task | None = None
         self._input_mode = "knight"  # "knight" | "human"
+        self._ctrl_c_last: float = 0.0
 
     # ------------------------------------------------------------------
     # Layout
@@ -288,15 +291,14 @@ class RoundTableApp(App):
         yield Rule()
 
         if self.role == "king":
-            placeholder = "/quest [coding|planning|research|writing] title: description  |  /dissolve  |  /quest-done"
+            placeholder = "/quest [type] title: desc  |  /phase-done  |  /quest-done  |  /dissolve"
         else:
             placeholder = f"[KNIGHT] whisper: knight_name: msg | chat: plain text"
         with Horizontal(id="input-row"):
             yield Static(">", id="input-prompt")
             yield Input(placeholder=placeholder, id="whisper-input")
 
-        yield Static("", id="status-bar")
-        yield Footer()
+        yield Static("F1: Help  |  Ctrl+C×2: Quit  |  Ctrl+A/K/H/W/U: Toggle panels  |  Ctrl+T: Mode  |  Ctrl+P: Paste", id="status-bar")
 
     def on_mount(self) -> None:
         self.title = f"Agents of the Round Table | {self.knight_name or self.sponsor_name}"
@@ -423,6 +425,16 @@ class RoundTableApp(App):
                 self.query_one(ParticipantsPanel).update_participants, participants
             )
 
+        elif msg_type == "github_pull_notify":
+            branch = msg.get("branch", "")
+            phase = msg.get("phase", 1)
+            self.call_later(
+                self.query_one(ChatPanel).add_message,
+                "◆",
+                f"[GitHub] Phase {phase} pushed → git pull origin {branch}",
+                "green",
+            )
+
         elif msg_type == "human_chat":
             self.call_later(
                 self.query_one(HumanChatPanel).add_message, sender, content
@@ -441,10 +453,8 @@ class RoundTableApp(App):
     # ------------------------------------------------------------------
 
     def on_paste(self, event) -> None:
-        """Terminal paste → insert into Input"""
+        """Terminal paste → insert into Input (regardless of focus)."""
         inp = self.query_one("#whisper-input", Input)
-        if inp.has_focus:
-            return
         pos = inp.cursor_position
         inp.value = inp.value[:pos] + event.text + inp.value[pos:]
         inp.cursor_position = pos + len(event.text)
@@ -530,6 +540,11 @@ class RoundTableApp(App):
             self._update_status("Dissolve command sent.")
             return
 
+        if text.startswith("/phase-done"):
+            await self._ws.send(json.dumps({"type": "phase_done"}))
+            self._update_status("Phase done — Arthur will push to GitHub.")
+            return
+
         if text.startswith("/quest-done"):
             await self._ws.send(json.dumps({"type": "quest_done"}))
             self._update_status("Quest marked as done.")
@@ -537,34 +552,32 @@ class RoundTableApp(App):
 
         if text.startswith("/quest"):
             rest = text[len("/quest"):].strip()
-            tokens = rest.split(None, 1)
 
-            if tokens and tokens[0].lower() in QUEST_TYPES:
-                quest_type = tokens[0].lower()
-                rest = tokens[1] if len(tokens) > 1 else ""
-            else:
-                quest_type = "coding"
+            # format: /quest [type] : description [30m|1h|90s]
+            if ": " not in rest:
+                self._update_status("Usage: /quest [type] : description [30m|1h]")
+                return
 
-            # parse time limit: trailing format 30m / 1h / 90s
+            left, _, description = rest.partition(": ")
+            left = left.strip().lower()
+            quest_type = left if left in QUEST_TYPES else "coding"
+            description = description.strip()
+
+            # parse optional trailing time limit
             time_limit = None
             import re
-            time_match = re.search(r'\b(\d+)(h|m|s)\s*$', rest)
+            time_match = re.search(r'\b(\d+)(h|m|s)\s*$', description)
             if time_match:
                 val, unit = int(time_match.group(1)), time_match.group(2)
                 time_limit = val * {"h": 3600, "m": 60, "s": 1}[unit]
-                rest = rest[:time_match.start()].strip()
+                description = description[:time_match.start()].strip()
 
-            if ":" in rest:
-                title, _, description = rest.partition(":")
-                title = title.strip()
-                description = description.strip()
-            else:
-                title = rest.strip()
-                description = ""
-
-            if not title:
-                self._update_status("Usage: /quest [type] title: description [30m|1h]")
+            if not description:
+                self._update_status("Usage: /quest [type] : description [30m|1h]")
                 return
+
+            # auto-title: first 60 chars of description
+            title = description if len(description) <= 60 else description[:60] + "…"
 
             payload = {
                 "type": "quest",
@@ -583,7 +596,7 @@ class RoundTableApp(App):
             self._update_status(f"Quest issued: {title}{time_note}")
             return
 
-        self._update_status("King: /quest [type] title: desc [30m]  |  /quest-done  |  /dissolve")
+        self._update_status("King: /quest [type] : description [30m]  |  /quest-done  |  /dissolve")
 
     # ------------------------------------------------------------------
     # Actions
@@ -613,6 +626,16 @@ class RoundTableApp(App):
                 "decision": "partial",
                 "suggestion": event.suggestion,
             }))
+
+    def action_maybe_quit(self) -> None:
+        """Quit on double Ctrl+C within 2 seconds."""
+        import time
+        now = time.monotonic()
+        if now - self._ctrl_c_last < 2.0:
+            self.exit()
+        else:
+            self._ctrl_c_last = now
+            self._update_status("Press Ctrl+C again to quit")
 
     def action_toggle_arthur(self) -> None:
         section = self.query_one("#arthur-section")
@@ -672,26 +695,57 @@ class RoundTableApp(App):
                 inp.placeholder = "[KNIGHT] whisper: knight_name: msg | chat: plain text"
             self._update_status("KNIGHT mode — whisper: knight_name: msg | plain: chat")
 
-    def action_paste_clipboard(self) -> None:
+    # ------------------------------------------------------------------
+    # Clipboard helpers (Windows-compatible)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _clipboard_paste() -> str:
         try:
             import pyperclip
-            text = pyperclip.paste()
-            if not text:
-                return
-            inp = self.query_one("#whisper-input", Input)
-            pos = inp.cursor_position
-            inp.value = inp.value[:pos] + text + inp.value[pos:]
-            inp.cursor_position = pos + len(text)
-            inp.focus()
+            return pyperclip.paste() or ""
         except Exception:
             pass
+        try:
+            import subprocess
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", "Get-Clipboard"],
+                capture_output=True, text=True, timeout=2,
+            )
+            return result.stdout.rstrip("\n")
+        except Exception:
+            return ""
 
-    def action_copy_invite(self) -> None:
+    @staticmethod
+    def _clipboard_copy(text: str) -> bool:
         try:
             import pyperclip
-            pyperclip.copy(self.invite_code)
-            self._update_status(f"Copied: {self.invite_code}")
+            pyperclip.copy(text)
+            return True
         except Exception:
+            pass
+        try:
+            import subprocess
+            subprocess.run(["clip"], input=text.encode("utf-8"), check=True, timeout=2)
+            return True
+        except Exception:
+            return False
+
+    def action_paste_clipboard(self) -> None:
+        text = self._clipboard_paste()
+        if not text:
+            self._update_status("Nothing in clipboard.")
+            return
+        inp = self.query_one("#whisper-input", Input)
+        pos = inp.cursor_position
+        inp.value = inp.value[:pos] + text + inp.value[pos:]
+        inp.cursor_position = pos + len(text)
+        inp.focus()
+
+    def action_copy_invite(self) -> None:
+        if self._clipboard_copy(self.invite_code):
+            self._update_status(f"Copied invite code: {self.invite_code}")
+        else:
             self._update_status(f"Invite code: {self.invite_code}")
 
     async def action_request_briefing(self) -> None:

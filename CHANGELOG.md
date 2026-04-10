@@ -5,6 +5,36 @@ Format: [SemVer](https://semver.org) — `major.minor.patch`
 
 ---
 
+## [0.2.0] — 2026-04-10
+
+### Added
+
+**GitHub Integration**
+
+- `rdt king --repo <github-url>` — connect a GitHub repo to the room
+- Token auto-detection: `gh auth token` → `GITHUB_TOKEN` env → manual PAT prompt
+- Arthur creates and manages a `round-table-{invite_code}` work branch
+- `/phase-done` King command — triggers Arthur to push phase output to GitHub; Knights receive `git pull` instruction automatically
+- On `/dissolve` or `/quest-done`: Arthur opens a PR from the work branch and merges it
+- Sponsors: auto prompted to clone or sync connected repo on `rdt join`
+
+**Arthur Improvements**
+
+- Interface Spec: after role assignment, Arthur drafts shared data models / API endpoint / module boundary agreement and writes it to the `Interface` Canvas section
+- Knights auto-fetch the Interface spec before their first work response
+- Quest description support: `/quest` now accepts a full description; Arthur summarizes and announces it to Knights
+
+**CLI**
+
+- `rdt king --output DIR` — configure export output directory (default: `./output`)
+- Quest command format: `/quest type : title — description` with `:` separator
+
+**Bug Fixes**
+
+- Ctrl+I → Ctrl+E for invite code copy shortcut
+
+---
+
 ## [0.1.0] — 2026-04-10
 
 Initial release.

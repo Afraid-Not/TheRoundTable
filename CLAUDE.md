@@ -224,7 +224,7 @@ Participants        ← Ctrl+U  (live list: 👑 King / 🛡 Sponsor → Knight)
 | `Ctrl+U` | Toggle Participants panel              |
 | `Ctrl+T` | Switch input mode (KNIGHT ↔ HUMAN)     |
 | `Ctrl+B` | Request Arthur briefing                |
-| `Ctrl+I` | Copy invite code to clipboard          |
+| `Ctrl+E` | Copy invite code to clipboard          |
 | `Ctrl+P` | Paste from clipboard into input        |
 | `Ctrl+Q` | Quit                                   |
 | `F1`     | Show help                              |
@@ -232,10 +232,10 @@ Participants        ← Ctrl+U  (live list: 👑 King / 🛡 Sponsor → Knight)
 ### King input commands
 
 ```
-/quest coding Build a REST API: CRUD for users and posts
-/quest planning Q3 product strategy: expand to enterprise
-/quest research Competitor analysis: top 5 AI coding tools
-/quest writing Technical blog: how we built this
+/quest coding : Build a REST API with CRUD for users and posts
+/quest planning : Q3 product strategy — expand to enterprise
+/quest research : Competitor analysis of top 5 AI coding tools
+/quest writing : Technical blog post on how we built this
 /quest-done      ← mark active quest complete and export
 /dissolve        ← close the room and export all quests
 ```

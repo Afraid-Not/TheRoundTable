@@ -1,6 +1,6 @@
 # Agents of the Round Table
 
-> Multi-user AI agent collaboration tool — v0.1.0
+> Multi-user AI agent collaboration tool — v0.2.0
 
 Human Sponsors bring their own AI Knights to the round table.
 The King issues a quest, and the Knights autonomously divide roles, form mini-teams, and produce real output — code, plans, documents.
@@ -75,11 +75,9 @@ pip install -e .
 rdt king
 rdt king --name "My Room"
 rdt king --name "My Room" --port 9000
-
-# External access (e.g. Tailscale)
 rdt king --host 100.85.30.48
-
-# Version check
+rdt king --host 100.85.30.48 --repo https://github.com/owner/repo   # GitHub integration
+rdt king --output ./my-output                                         # custom output dir
 rdt --version
 ```
 
@@ -150,7 +148,7 @@ Participants        ← Ctrl+U  (live participant list)
 | `Ctrl+U` | Toggle Participants panel          |
 | `Ctrl+T` | Switch input mode (KNIGHT ↔ HUMAN) |
 | `Ctrl+B` | Request Arthur briefing            |
-| `Ctrl+I` | Copy invite code to clipboard      |
+| `Ctrl+E` | Copy invite code to clipboard      |
 | `Ctrl+P` | Paste from clipboard into input    |
 | `Ctrl+Q` | Quit                               |
 | `F1`     | Show help                          |
@@ -158,10 +156,11 @@ Participants        ← Ctrl+U  (live participant list)
 ### King commands
 
 ```
-/quest coding   Build a REST API: CRUD for users and posts   30m
-/quest planning Q3 product strategy: expand to enterprise
-/quest research Competitor analysis: top 5 AI coding tools
-/quest writing  Technical blog: how we built this
+/quest coding : Build a REST API with CRUD for users and posts
+/quest planning : Q3 product strategy — expand to enterprise
+/quest research : Competitor analysis of top 5 AI coding tools
+/quest writing : Technical blog post on how we built this
+/phase-done                      ← push current phase to GitHub (if repo connected)
 /quest-done                      ← mark active quest complete + export
 /dissolve                        ← close the room + export all quests
 ```
@@ -215,6 +214,35 @@ Section ownership is tracked: writing to another Knight's section triggers Arthu
 | `planning` | Goals / Strategy / Action plan / Risks      |
 | `research` | Per-topic findings + sources + synthesis    |
 | `writing`  | TOC + per-chapter sections                  |
+
+---
+
+## GitHub Integration (optional)
+
+Connect a GitHub repo to sync quest output automatically.
+
+### King — connect a repo
+
+```bash
+rdt king --repo https://github.com/owner/repo
+```
+
+Token is resolved automatically: `gh auth token` → `GITHUB_TOKEN` env → manual PAT prompt.
+
+On room start, Arthur creates a `round-table-{invite_code}` branch and manages all pushes.
+
+### Sponsor — auto-sync on join
+
+When joining a room that has a GitHub repo connected, you are prompted to clone or sync the repo before the TUI opens.
+
+### Phase-based workflow
+
+```
+King: /phase-done    ← push current phase output to GitHub branch
+                        Arthur handles git add/commit/push
+                        Knights receive git pull command automatically
+King: /dissolve      ← Arthur opens a PR and merges the work branch
+```
 
 ---
 
