@@ -21,17 +21,19 @@ and AI agents autonomously collaborate to complete quests issued by the King.
 
 ## Key Concepts
 
-| Term             | Description                                                                  |
-| ---------------- | ---------------------------------------------------------------------------- |
-| **King**         | Room host. Issues quests, selects types, operates Arthur. No Knight.         |
-| **Sponsor**      | Human participant. Designs their Knight and steers it via Whisper.           |
-| **Knight**       | Sponsor's AI agent. Does the actual work at the round table.                 |
-| **Arthur**       | Supervisor AI powered by the King's Claude Code. One instance per session.   |
-| **Quest**        | Unit of work issued by the King. Type (coding/planning/etc.) chosen by King. |
-| **Canvas**       | Shared space where quest output accumulates. Backed by SQLite.               |
-| **Chat Session** | Session where Knights discuss and debate roles.                              |
-| **Work Session** | Session where each Knight works independently.                               |
-| **Whisper**      | Private message from Sponsor → Knight only. Logged server-side.              |
+| Term           | Description                                                                  |
+| -------------- | ---------------------------------------------------------------------------- |
+| **King**       | Room host. Issues quests, selects types, operates Arthur. No Knight.         |
+| **Sponsor**    | Human participant. Designs their Knight and steers it via Whisper.           |
+| **Knight**     | Sponsor's AI agent. Does the actual work at the round table.                 |
+| **Arthur**     | Supervisor AI powered by the King's Claude Code. Event-driven, not running.  |
+| **Quest**      | Unit of work issued by the King. Type (coding/planning/etc.) chosen by King. |
+| **Canvas**     | Shared space where quest output accumulates. Backed by SQLite.               |
+| **Sprint**     | Agile work cycle: planning → active → retro → done. Managed by Arthur.       |
+| **Todo**       | Per-Knight task within a sprint. Assigned by Arthur, completed by Sponsor.   |
+| **Focus Mode** | Knight ignores general chat when it has an active todo.                      |
+| **Whisper**    | Private message from Sponsor → Knight only. Logged server-side.              |
+| **Snapshot**   | JSON state dump pushed to GitHub after each sprint for resume support.       |
 
 ---
 
@@ -45,15 +47,15 @@ Claude Code CLI (King's Plan)
        ↓ WebSocket
   [Relay Server] ── FastAPI + WebSocket (no AI calls)
        ↓ broadcast
-┌──────────────────────────────────────┐
+┌──────────────────────────────────────────┐
 │ [Sponsor A Machine]  [Sponsor B Machine] │
 │ Claude Code CLI      Claude Code CLI     │
 │ (Sponsor A Plan)     (Sponsor B Plan)    │
-│       ↓                     ↓           │
+│       ↓                     ↓            │
 │   Knight A              Knight B         │
-│       └──── WebSocket ────┘             │
-│              ↓                           │
-│         [Canvas] (SQLite)                │
+│       └──── WebSocket ────┘              │
+│              ↓                            │
+│         [Canvas] (SQLite)                 │
 └──────────────────────────────────────────┘
           ↓ full log
        SQLite DB
@@ -68,18 +70,21 @@ Claude Code CLI (King's Plan)
 ```
 Quest issued
     ↓
-[Chat Session]              [Work Session]
-Knights discuss roles       Each Knight works independently
-Arthur monitors             Arthur monitors
-    ↓                            ↓
-Chat log → SQLite           Work log → SQLite
-    └──────────┬──────────────────┘
-               ↓
-      injected as context for next session
+Arthur: role assignment + Sprint 1 planning
+    ↓
+Each Knight: receives todo → enters focus mode
+    ↓
+Sponsor: /done [summary] when task complete
+    ↓
+Arthur: retrospective → git commit → push → snapshot
+    ↓
+Arthur: Sprint N+1 planning (if work remains)
+    ↓
+... repeat until quest complete
 ```
 
-All session conversations are stored in SQLite in full. No separate summary extraction.
-Knights and Arthur query the log directly when they need context.
+All session conversations and sprint/todo state are stored in SQLite.
+Arthur reads summarized event logs rather than raw full message logs.
 
 ---
 
@@ -88,30 +93,19 @@ Knights and Arthur query the log directly when they need context.
 ### Responsibilities
 
 - Supervise Knights, approve/modify role assignments
-- Mediate conflicts and overlaps between sessions
+- Mediate conflicts and overlaps
+- Manage sprint lifecycle: planning, todo assignment, retrospective
+- Commit sprint output to GitHub and push state snapshots
 - Deliver periodic briefings to Sponsors
 - Design Canvas structure based on quest type
 - Determine when a quest is complete
 
-### Instance Structure
-
-Arthur creates one independent instance per session.
-
-```
-Chat Session 1 → Arthur Instance A
-Chat Session 2 → Arthur Instance B
-Work Session 1 → Arthur Instance C
-```
-
 ### Token Optimization Strategy (Important)
-
-Reading all session messages in real time would burn the King's Claude Code Plan.
-The following strategies must be applied:
 
 **1. Event-based intervention**
 
 - Only invoked on specific trigger events, not continuous monitoring
-- Triggers: role proposal / conflict detected / session closed / briefing requested
+- Triggers: `role_proposal` / `conflict_detected` / `sprint_planning` / `todo_done` / `sprint_done` / `briefing_request`
 
 **2. Summary-based context**
 
@@ -127,6 +121,25 @@ The following strategies must be applied:
 
 - Arthur writes a summary to SQLite when a session closes
 - Next session uses the summary as context instead of the full log
+
+### Sprint Event Flow
+
+```
+quest_issued
+    → arthur_events: role_proposal + sprint_planning
+    → Arthur: assign roles, create Sprint row + Todo rows, broadcast sprint_start
+    → Knights: enter focus mode with assigned todo
+
+todo_done (from Sponsor /done)
+    → arthur_events: todo_done
+    → Arthur: mark todo done, reassign if orphans remain
+    → If all todos done → arthur_events: sprint_done
+
+sprint_done
+    → Arthur: retrospective LLM call, git commit, approval_request, git push, push_state_snapshot
+    → If more work → sprint_planning for Sprint N+1
+    → Else → suggest /quest-done to King
+```
 
 ---
 
@@ -199,6 +212,16 @@ On start, Arthur's ASCII figure is displayed with room info alongside:
 
 The invite code is saved to `~/.roundtable/.room` (deleted on room close).
 
+### Standalone Arthur host
+
+```bash
+rdt arthur CODE
+```
+
+Starts the relay server and Arthur subprocess without the King's TUI.
+Implemented as `cmd_arthur()` in `cli.py`. Blocks until Ctrl+C.
+Uses `_start_server_and_arthur()` shared helper (also used by `rdt king`).
+
 ### Sponsor (participant)
 
 ```bash
@@ -216,7 +239,7 @@ After setup, **the King must approve the Sponsor's entry**:
 - King sees: `⚔  Join Request / Sponsor: Alice / [A]llow / [D]eny`
 - Sponsor sees: _"The King is appointing knights. Please wait..."_
 - Timeout: 120 seconds. Denial disconnects the Sponsor immediately.
-- On approval, the repo is auto-synced (pull/clone), then the Knight subprocess starts.
+- On approval: session saved to `~/.roundtable/sessions/{code}.json`, repo auto-synced, Knight subprocess starts.
 
 Knight profile resolution order:
 
@@ -226,6 +249,28 @@ Knight profile resolution order:
 4. `~/.roundtable/knight.yaml` (global fallback)
 
 If none found, the profile wizard runs automatically before connecting.
+
+### Resume
+
+```bash
+rdt resume CODE
+rdt resume CODE --server 192.168.x.x:8000
+```
+
+Implemented as `cmd_resume()` in `cli.py`. Two modes detected automatically:
+
+**Arthur mode** (SQLite present locally):
+
+- `_lookup_room()` finds room in `roundtable.db` by invite code
+- Server started with `--resume-code CODE` — marks old participants as left, reuses invite code
+- Arthur starts fresh; full DB history is intact
+
+**Knight mode** (`~/.roundtable/sessions/{code}.json` present):
+
+- `_load_knight_session()` reads saved session (sponsor name, knight name, server URL)
+- If server reachable: reconnects directly
+- If server unreachable: `_pull_state_snapshot()` fetches `.roundtable/session.json` from GitHub clone, `_reconstruct_sqlite()` rebuilds `roundtable.db`, server started locally
+- On reconnect: server queries `todos` for pending/in-progress item, sends `todo_assign` with `resumed: True`
 
 ### Knight profile management
 
@@ -247,7 +292,8 @@ No full-screen panels. Messages appear in a continuous stream; the input line st
 ```
 [10:32] ◆ Connected as GwangHo  (invite: A3F8C21D)
 [10:33] Arthur  [Quest Brief] Build a REST API...
-[10:33] Merlin  I'll handle /src/api.py
+[10:33] ◆ [TASK] Implement /src/auth.py — JWT auth module
+[10:33] Merlin  Starting auth implementation...
 > _
 ```
 
@@ -259,7 +305,7 @@ Typing `/` shows an autocomplete popup with all commands available for that role
 /init                                   run Arthur Q&A setup → generates TABLE.md
 /quest coding : Build a REST API        issue a quest (coding / planning / research / writing)
 /quest planning : Q3 strategy 30m       with optional time limit (e.g. 30m, 1h)
-/phase-done                             push current phase to GitHub (if repo connected)
+/sprint                                 manually trigger sprint planning
 /quest-done                             mark active quest complete and export
 /dissolve                               close the room and export all quests
 /briefing                               request Arthur progress briefing
@@ -271,10 +317,11 @@ Typing `/` shows an autocomplete popup with all commands available for that role
 ### Sponsor commands
 
 ```
-/briefing   request Arthur progress briefing
-/human      switch to human input mode
-/knight     switch to knight input mode
-/code       print invite code
+/done [summary]   mark Knight's current todo as done (with optional summary)
+/briefing         request Arthur progress briefing
+/human            switch to human input mode
+/knight           switch to knight input mode
+/code             print invite code
 /help   /quit
 ```
 
@@ -301,7 +348,7 @@ Switch back with `/knight`.
 
 ## Approval System
 
-When Arthur needs a decision (role assignment, conflict resolution), it sends an
+When Arthur needs a decision (role assignment, conflict resolution, sprint commit), it sends an
 `approval_request` to the server. The server:
 
 1. Saves the request to the `approvals` table
@@ -350,6 +397,27 @@ Arthur dynamically designs the Canvas based on the quest content.
 
 Canvas is **append-only**. Overwrites require Arthur approval.
 Section ownership is enforced: writing to another Knight's section triggers a `conflict_detected` Arthur event.
+
+---
+
+## Database Schema
+
+Key tables beyond the base schema:
+
+**`sprints`** — agile sprint lifecycle per quest
+
+- `status`: `planning` | `active` | `retro` | `done`
+- `retro_summary`: Arthur's retrospective text
+
+**`todos`** — per-Knight task within a sprint
+
+- `status`: `pending` | `in_progress` | `done`
+- `knight_name`: assigned Knight
+
+**`arthur_events`** — trigger queue Arthur polls
+
+- `event_type` accepts any string (no CHECK constraint) to support new event types without migration
+- Common types: `role_proposal`, `sprint_planning`, `todo_done`, `sprint_done`, `briefing_request`, `conflict_detected`, `canvas_overwrite`, `orphan_branches_found`
 
 ---
 
@@ -409,17 +477,29 @@ feature/xxx  →  dev  →  (release)  →  main  [tag vx.x.x]
 - Whispers are delivered only to the target Knight client but are logged server-side.
 - Arthur **must** write a summary to SQLite when a session closes.
 - Invite codes are 8-character hex (`token_hex(4).upper()`) — alphanumeric only, no special chars.
-- All config and state lives under `~/.roundtable/`: `knight.yaml`, `.onboarded`, `.room`.
+- All config and state lives under `~/.roundtable/`: `knight.yaml`, `.onboarded`, `.room`, `sessions/`.
 - The `.room` file (`~/.roundtable/.room`) holds the active invite code during a session — deleted on room close.
 - Global knight profile lives at `~/.roundtable/knight.yaml` — auto-generated on first `rdt` invocation. If absent on `rdt join`, the wizard runs automatically before connecting.
 - First-run onboarding triggers on any `rdt` command when `~/.roundtable/.onboarded` is absent.
 - `rdt king` and `rdt join` both run interactive setup sessions before connecting (`_setup_king()` / `_setup_sponsor()`).
 - Sponsor entry requires King approval: server holds the WebSocket open with `asyncio.Event` (120s timeout). Only TUI connections (role=sponsor, no `knight_name`) go through the gate — Knight subprocesses do not.
+- On King approval, TUI calls `_save_session()` which writes `~/.roundtable/sessions/{code}.json` with sponsor name, knight name, server URL.
 - Knight name picker uses `prompt_toolkit.Application` with arrow-key navigation. Taken names fetched from `GET /rooms/{code}/knights` before showing the list.
 - Server logs go to `round-table-work/{invite_code}/rdt-server.log`, Arthur logs to `rdt-arthur.log` in the same folder.
 - `round-table-work/{invite_code}/TABLE.md` is auto-generated by Arthur via `/init` — injected into the system prompt of Arthur and all Knights every call.
 - `~/.roundtable/ARTHUR.md` — optional global system prompt appended to every Arthur instance.
 - `~/.roundtable/KNIGHTS.md` — optional global system prompt appended to every Knight.
 - Repo sync (clone/pull) on `rdt join` happens **after King approval**, not before TUI start. Uses auto mode (no interactive prompts).
+- On `rdt resume` in Knight mode with dead server: pulls `.roundtable/session.json` from the GitHub repo (git clone to temp dir), reconstructs `roundtable.db` via `_reconstruct_sqlite()`, starts server locally.
+- `_git_setup_clone()` in `arthur.py` does `git fetch + checkout + pull` when the clone already exists (handles resume sync).
+- `_push_state_snapshot()` writes `.roundtable/session.json` into the repo clone after every sprint push.
+- On Knight reconnect: server queries `todos` for pending/in_progress todo belonging to that knight and re-sends `todo_assign` with `resumed: True`.
+- `arthur_events.event_type` has no CHECK constraint — dropped to allow new event types without migration.
+- Knight's `_focus_mode` flag: set `True` on `todo_assign`, cleared on `sprint_retro`. In focus mode, `knight_message` events are ignored unless the Knight's name is mentioned.
 - Typing `/` in TUI input shows autocomplete popup with role-specific slash commands (`_SlashCompleter` in `client/tui/app.py`).
 - `client/tui/widgets.py` is empty and kept only for import compatibility.
+- `rdt arthur CODE` runs `cmd_arthur()` — starts server+Arthur only, no TUI.
+- `rdt resume CODE` runs `cmd_resume()` — auto-detects Arthur mode (SQLite) vs Knight mode (session JSON).
+- Server `--resume-code CODE` flag: finds existing room in SQLite, marks old `participants.left_at`, reuses invite code.
+- New REST endpoints: `GET /rooms/{code}/sprints`, `GET /rooms/{code}/todos`.
+- Quest issuance pushes both `role_proposal` AND `sprint_planning` arthur_events simultaneously.

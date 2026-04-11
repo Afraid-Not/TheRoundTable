@@ -63,6 +63,8 @@ class KnightAgent:
     _respond_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _assigned_sections: list[str] = field(default_factory=list, repr=False)
     _paused: bool = field(default=False, repr=False)
+    _focus_mode: bool = field(default=False, repr=False)
+    _current_todo: dict = field(default_factory=dict, repr=False)  # {todo_id, task}
     _interface_spec: str = field(default="", repr=False)
     _interface_fetched: bool = field(default=False, repr=False)
     _canvas_event: asyncio.Event | None = field(default=None, repr=False)
@@ -156,6 +158,58 @@ class KnightAgent:
             print(f"[{self.config.name}] Resumed.", flush=True)
             return
 
+        # Sprint / focus mode messages
+        if msg_type == "todo_assign":
+            if msg.get("knight_name") == self.config.name:
+                self._focus_mode = True
+                self._current_todo = {
+                    "todo_id": msg.get("todo_id", 0),
+                    "task": msg.get("task", ""),
+                }
+                todo_directive = f"[Sprint Todo] {self._current_todo['task']}"
+                self._pending_whispers.insert(0, todo_directive)
+                print(
+                    f"[{self.config.name}] Todo assigned (focus mode ON): {self._current_todo['task']}",
+                    flush=True,
+                )
+                self._schedule_response(delay=1.0)
+            return
+
+        if msg_type == "sprint_start":
+            sprint_id = msg.get("sprint_id")
+            number = msg.get("number", 1)
+            todos = msg.get("todos", [])
+            # find this Knight's todo in the list
+            my_todo = next(
+                (t for t in todos if t.get("knight_name") == self.config.name),
+                None,
+            )
+            if my_todo:
+                self._focus_mode = True
+                self._current_todo = {
+                    "todo_id": my_todo.get("todo_id", 0),
+                    "task": my_todo.get("task", ""),
+                }
+                todo_directive = f"[Sprint {number} Todo] {self._current_todo['task']}"
+                self._pending_whispers.insert(0, todo_directive)
+                print(
+                    f"[{self.config.name}] Sprint {number} started, todo (focus mode ON): {self._current_todo['task']}",
+                    flush=True,
+                )
+                self._schedule_response(delay=1.0)
+            else:
+                # No todo for this Knight in this sprint — stay in whatever mode
+                print(f"[{self.config.name}] Sprint {number} started — no todo assigned.", flush=True)
+            return
+
+        if msg_type == "sprint_retro":
+            self._focus_mode = False
+            self._current_todo = {}
+            print(f"[{self.config.name}] Sprint retrospective — focus mode OFF.", flush=True)
+            self._history.append({"role": "SYSTEM", "content": "[Sprint Retrospective] Discuss the sprint with your teammates."})
+            self._schedule_response(delay=1.5)
+            return
+
         # Whisper: Sponsor instruction to incorporate into the next response
         if msg_type == "whisper":
             directive = f"[Sponsor Whisper] {content}"
@@ -168,7 +222,13 @@ class KnightAgent:
             self._history.append({"role": sender, "content": content})
             if sender == self.config.name:
                 return
-            # Another Knight's message → consider responding after debounce
+            # In focus mode: only respond if directly mentioned
+            if self._focus_mode:
+                if self.config.name.lower() in content.lower():
+                    self._schedule_response()
+                # else: mute — stay focused on todo
+                return
+            # Normal mode: respond after debounce
             self._schedule_response()
 
         elif msg_type == "system":
@@ -269,12 +329,21 @@ class KnightAgent:
             pull_block = f"[Action required] Run this command before responding: {self._pending_pull}\n\n"
             self._pending_pull = ""
 
+        todo_block = ""
+        if self._focus_mode and self._current_todo:
+            todo_block = (
+                f"=== CURRENT SPRINT TODO (HIGH PRIORITY) ===\n"
+                f"Todo ID: {self._current_todo['todo_id']}\n"
+                f"Task: {self._current_todo['task']}\n"
+                f"Focus on completing this task. Ignore unrelated chatter.\n\n"
+            )
+
         recent = self._history[-self.HISTORY_WINDOW:]
         history_block = "\n".join(
             f"{m['role']}: {m['content']}" for m in recent
         )
 
-        return f"""{pull_block}{whisper_block}=== Round Table Conversation ===
+        return f"""{pull_block}{todo_block}{whisper_block}=== Round Table Conversation ===
 {history_block}
 
 === Instructions ===
@@ -327,9 +396,20 @@ Output the statement only. No name prefix."""
                 "Read files with: gh api repos/OWNER/REPO/contents/PATH --jq '.content' | base64 -d"
             )
 
+        focus_block = ""
+        if self._focus_mode and self._current_todo:
+            focus_block = (
+                f"\n\n[FOCUS MODE ACTIVE]\n"
+                f"You are in a work sprint. Your assigned task:\n"
+                f"  {self._current_todo['task']}\n"
+                f"Work independently on this task. Do not respond to other Knights' general chatter.\n"
+                f"You WILL respond to: Sponsor whispers, Arthur messages, and direct mentions of your name.\n"
+                f"Report completion when done."
+            )
+
         base = f"""You are "{self.config.name}".
 Role: {self.config.role}
-Personality: {self.config.personality}{assigned}{interface_block}{repo_block}
+Personality: {self.config.personality}{assigned}{interface_block}{repo_block}{focus_block}
 
 You are a participant in an "Agents of the Round Table" collaborative session.
 Collaborate with other Knights to complete the quest issued by the King.

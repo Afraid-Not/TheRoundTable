@@ -845,6 +845,15 @@ def cmd_join(args) -> int:
             cmd += ["--repo-path", local_repo_path]
         knight_proc_holder[0] = subprocess.Popen(cmd)
 
+    session_info = {
+        "invite_code": setup.code,
+        "server": setup.server,
+        "sponsor": setup.sponsor,
+        "knight_name": knight_name,
+        "knight_yaml": knight_yaml,
+        "github_repo": github_repo,
+    }
+
     app = RoundTableApp(
         server_url=server,
         invite_code=setup.code,
@@ -853,12 +862,560 @@ def cmd_join(args) -> int:
         role="sponsor",
         join_payload=join_payload,
         on_knight_start=start_knight,
+        session_info=session_info,
     )
 
     try:
         app.run()
     finally:
         _kill(knight_proc_holder[0])
+
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# rdt arthur
+# ---------------------------------------------------------------------------
+
+def _start_server_and_arthur(
+    name: str,
+    host: str,
+    port: int,
+    output: str,
+    repo: str | None,
+    github_token: str,
+    briefing_interval: int,
+    resume_code: str | None = None,
+) -> tuple[subprocess.Popen, subprocess.Popen, str]:
+    """Start server + Arthur subprocess. Returns (server_proc, arthur_proc, invite_code)."""
+    server_cmd = [
+        sys.executable, "-u", "-m", "server.main",
+        "--name", name,
+        "--host", host,
+        "--port", str(port),
+        "--output", output,
+    ]
+    if repo:
+        server_cmd += ["--github-repo", repo, "--github-token", github_token]
+    if resume_code:
+        server_cmd += ["--resume-code", resume_code]
+
+    server_proc = subprocess.Popen(
+        server_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+    )
+
+    invite_code: str | None = None
+    deadline = time.time() + 15
+    for line in server_proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        m = re.search(r"Code\s*:\s*(\S+)", line)
+        if m:
+            c = m.group(1)
+            if c != "INVALID":
+                invite_code = c
+            break
+        if time.time() > deadline:
+            break
+
+    if not invite_code:
+        _kill(server_proc)
+        raise RuntimeError("Failed to get invite code from server.")
+
+    _log_dir = Path("round-table-work") / invite_code
+    _log_dir.mkdir(parents=True, exist_ok=True)
+    _server_log = str(_log_dir / "rdt-server.log")
+    _arthur_log = str(_log_dir / "rdt-arthur.log")
+
+    threading.Thread(target=_drain, args=(server_proc, _server_log), daemon=True).start()
+
+    _local = "localhost" if host == "0.0.0.0" else host
+    server_url = f"ws://{_local}:{port}"
+
+    arthur_proc = subprocess.Popen(
+        [sys.executable, "-m", "client.arthur",
+         "--server", server_url,
+         "--invite", invite_code,
+         "--briefing-interval", str(briefing_interval)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+    )
+    threading.Thread(target=_drain, args=(arthur_proc, _arthur_log), daemon=True).start()
+    time.sleep(0.5)
+
+    return server_proc, arthur_proc, invite_code
+
+
+def cmd_arthur(args) -> int:
+    """Start Arthur as the standalone session host (no King TUI)."""
+    _section(" Arthur Setup ")
+    lan_ip = _local_ip()
+
+    name   = _prompt_input("Session name",  "Round Table")
+    host   = _prompt_input("Host",          lan_ip)
+    port   = 8000
+    if ":" in host:
+        host, _, p = host.rpartition(":")
+        port = int(p) if p.isdigit() else 8000
+    else:
+        p = _prompt_input("Port",           "8000")
+        port = int(p) if p.isdigit() else 8000
+    output = _prompt_input("Output path",   "./output")
+
+    repo = None
+    detected = _detect_github_repo()
+    if detected:
+        print(f"\n  GitHub repo detected: {_c(detected, _GREEN)}")
+        ans = input("  Use this repo? (Y/N): ").strip().upper()
+        repo = detected if ans == "Y" else None
+    else:
+        custom = input("\n  GitHub repo URL (Enter to skip): ").strip()
+        repo = custom or None
+
+    github_token = ""
+    if repo:
+        github_token = _resolve_github_token(repo)
+        if not github_token:
+            print("Warning: no GitHub token — repo integration disabled.", file=sys.stderr)
+            repo = None
+
+    print()
+
+    try:
+        server_proc, arthur_proc, invite_code = _start_server_and_arthur(
+            name=name, host=host, port=port, output=output,
+            repo=repo, github_token=github_token, briefing_interval=300,
+        )
+    except RuntimeError as e:
+        print(f"  Error: {e}", file=sys.stderr)
+        return 1
+
+    _room_file = Path.home() / ".roundtable" / ".room"
+    _room_file.parent.mkdir(parents=True, exist_ok=True)
+    _room_file.write_text(invite_code, encoding="utf-8")
+
+    _local = "localhost" if host == "0.0.0.0" else host
+    print(_c(f"\n  Arthur is running. Session host mode.", _GREEN))
+    print(f"  Invite Code : {_c(invite_code, _GREEN)}")
+    print(f"  Join        : {_c(f'rdt join {invite_code} --server {_local}:{port}', _GREEN)}")
+    print(f"  Resume      : {_c(f'rdt resume {invite_code}', _YELLOW)}")
+    print(_c("\n  Press Ctrl+C to stop.\n", _DIM))
+
+    try:
+        server_proc.wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        _kill(arthur_proc, server_proc)
+        _room_file.unlink(missing_ok=True)
+        print(f"\n  Session '{name}' stopped. (Code: {invite_code})")
+        print(f"  Resume later with: {_c(f'rdt resume {invite_code}', _YELLOW)}")
+
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# rdt resume
+# ---------------------------------------------------------------------------
+
+def _lookup_room(invite_code: str) -> dict | None:
+    """Look up a room in SQLite by invite_code. Returns row dict or None."""
+    import sqlite3
+    from pathlib import Path as _P
+
+    # Same path as server/db.py: project_root/roundtable.db
+    db_candidates = [
+        Path("roundtable.db"),
+        Path(__file__).parent / "roundtable.db",
+    ]
+    db_path = next((p for p in db_candidates if p.exists()), None)
+    if not db_path:
+        return None
+
+    try:
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        cur = conn.execute(
+            "SELECT id, name, invite_code, github_repo FROM room WHERE invite_code = ? AND dissolved_at IS NULL",
+            (invite_code.upper(),),
+        )
+        row = cur.fetchone()
+        conn.close()
+        return dict(row) if row else None
+    except Exception:
+        return None
+
+
+def _load_knight_session(code: str) -> dict | None:
+    """Load saved Knight session info from ~/.roundtable/sessions/{code}.json."""
+    import json as _json
+    p = Path.home() / ".roundtable" / "sessions" / f"{code}.json"
+    if not p.exists():
+        return None
+    try:
+        return _json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _pull_state_snapshot(github_repo: str, code: str) -> dict | None:
+    """Clone/pull the repo and read .roundtable/session.json. Returns snapshot dict or None."""
+    import json as _json, tempfile as _tmp
+
+    print(f"  Pulling state snapshot from repo...", flush=True)
+    tmp = _tmp.mkdtemp(prefix="rdt-resume-")
+    try:
+        r = subprocess.run(
+            ["git", "clone", "--depth=1", github_repo, tmp],
+            capture_output=True, text=True, timeout=60,
+        )
+        if r.returncode != 0:
+            print(f"  Clone failed: {r.stderr[:200]}", file=sys.stderr)
+            return None
+        snap_path = Path(tmp) / ".roundtable" / "session.json"
+        if not snap_path.exists():
+            print("  No state snapshot found in repo (.roundtable/session.json missing).", file=sys.stderr)
+            return None
+        snap = _json.loads(snap_path.read_text(encoding="utf-8"))
+        if snap.get("invite_code", "").upper() != code.upper():
+            print("  Snapshot invite code mismatch.", file=sys.stderr)
+            return None
+        return snap
+    except Exception as e:
+        print(f"  Snapshot pull error: {e}", file=sys.stderr)
+        return None
+    finally:
+        import shutil as _sh
+        _sh.rmtree(tmp, ignore_errors=True)
+
+
+def _reconstruct_sqlite(snapshot: dict) -> bool:
+    """Rebuild roundtable.db from a state snapshot. Returns True on success."""
+    import sqlite3, json as _json
+    from server.db import DB_PATH, SCHEMA
+
+    db_path = str(DB_PATH)
+    try:
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.executescript(SCHEMA)
+
+        code = snapshot["invite_code"]
+        name = snapshot.get("room_name", "Round Table")
+        github_repo = snapshot.get("github_repo") or None
+
+        # Check if room already exists (partial resume)
+        existing = conn.execute(
+            "SELECT id FROM room WHERE invite_code = ? AND dissolved_at IS NULL", (code,)
+        ).fetchone()
+
+        if existing:
+            room_id = existing[0]
+        else:
+            cur = conn.execute(
+                "INSERT INTO room (name, invite_code, github_repo) VALUES (?, ?, ?)",
+                (name, code, github_repo),
+            )
+            room_id = cur.lastrowid
+
+        # Restore participants
+        for p in snapshot.get("participants", []):
+            existing_p = conn.execute(
+                "SELECT id FROM participants WHERE room_id = ? AND knight_name = ?",
+                (room_id, p.get("knight_name")),
+            ).fetchone()
+            if not existing_p:
+                conn.execute(
+                    "INSERT INTO participants (room_id, role, sponsor_name, knight_name, knight_role, knight_personality) "
+                    "VALUES (?, 'sponsor', ?, ?, ?, ?)",
+                    (room_id, p.get("sponsor_name", ""), p.get("knight_name", ""),
+                     p.get("knight_role", ""), p.get("knight_personality", "")),
+                )
+
+        # Restore quests
+        quest_id_map: dict[int, int] = {}
+        for q in snapshot.get("quests", []):
+            existing_q = conn.execute(
+                "SELECT id FROM quests WHERE room_id = ? AND title = ?",
+                (room_id, q.get("title")),
+            ).fetchone()
+            if existing_q:
+                quest_id_map[q["id"]] = existing_q[0]
+            else:
+                cur = conn.execute(
+                    "INSERT INTO quests (room_id, title, description, type, status) VALUES (?, ?, ?, ?, ?)",
+                    (room_id, q.get("title", ""), q.get("title", ""),
+                     q.get("type", "coding"), q.get("status", "active")),
+                )
+                quest_id_map[q["id"]] = cur.lastrowid
+
+        # Restore sprints
+        sprint_id_map: dict[int, int] = {}
+        for s in snapshot.get("sprints", []):
+            existing_s = conn.execute(
+                "SELECT id FROM sprints WHERE room_id = ? AND number = ?",
+                (room_id, s.get("number")),
+            ).fetchone()
+            if existing_s:
+                sprint_id_map[s["id"]] = existing_s[0]
+            else:
+                q_id = quest_id_map.get(s.get("quest_id")) if s.get("quest_id") else None
+                cur = conn.execute(
+                    "INSERT INTO sprints (room_id, quest_id, number, status) VALUES (?, ?, ?, ?)",
+                    (room_id, q_id, s.get("number", 1), s.get("status", "active")),
+                )
+                sprint_id_map[s["id"]] = cur.lastrowid
+
+        # Restore todos
+        for t in snapshot.get("todos", []):
+            sprint_id = sprint_id_map.get(t.get("sprint_id"))
+            if not sprint_id:
+                continue
+            existing_t = conn.execute(
+                "SELECT id FROM todos WHERE sprint_id = ? AND knight_name = ? AND task = ?",
+                (sprint_id, t.get("knight_name"), t.get("task")),
+            ).fetchone()
+            if not existing_t:
+                conn.execute(
+                    "INSERT INTO todos (sprint_id, knight_name, task, status) VALUES (?, ?, ?, ?)",
+                    (sprint_id, t.get("knight_name", ""), t.get("task", ""), t.get("status", "pending")),
+                )
+
+        conn.commit()
+        conn.close()
+        return True
+    except Exception as e:
+        print(f"  SQLite reconstruction failed: {e}", file=sys.stderr)
+        return False
+
+
+def _resume_as_knight(code: str, session: dict) -> int:
+    """Reconnect to an existing session as a Knight using saved session info."""
+    server = session.get("server", "localhost:8000")
+    sponsor = session.get("sponsor", "Sponsor")
+    knight_name = session.get("knight_name", "")
+    knight_yaml = session.get("knight_yaml") or _find_knight_yaml()
+    github_repo = session.get("github_repo", "")
+
+    if not server.startswith("ws://") and not server.startswith("wss://"):
+        server = f"ws://{server}"
+
+    _section(f" Resuming as Knight ")
+    print(f"  Code    : {_c(code, _GREEN)}")
+    print(f"  Server  : {server}")
+    print(f"  Knight  : {knight_name}")
+    print(f"  Sponsor : {sponsor}\n")
+
+    # Verify server is reachable
+    server_alive = False
+    try:
+        import urllib.request as _urlreq
+        http_base = server.replace("ws://", "http://").replace("wss://", "https://")
+        with _urlreq.urlopen(f"{http_base}/rooms/{code}", timeout=5) as resp:
+            server_alive = True
+    except Exception:
+        pass
+
+    if not server_alive:
+        print(f"  Server at {server.replace('ws://', '')} is not reachable.")
+        if not github_repo:
+            print("  No GitHub repo configured — cannot reconstruct state.", file=sys.stderr)
+            print("  Ask the Arthur host to run: " + _c(f"rdt resume {code}", _YELLOW))
+            return 1
+
+        print(f"  Attempting to restore session from GitHub repo...")
+        snapshot = _pull_state_snapshot(github_repo, code)
+        if not snapshot:
+            print("  Cannot restore state. Ask the Arthur host to run: " + _c(f"rdt resume {code}", _YELLOW))
+            return 1
+
+        print("  Rebuilding local state from snapshot...")
+        if not _reconstruct_sqlite(snapshot):
+            return 1
+
+        # Now start server + Arthur locally
+        lan_ip = _local_ip()
+        host   = _prompt_input("Host to bind", lan_ip)
+        port_s = _prompt_input("Port",         "8000")
+        port   = int(port_s) if port_s.isdigit() else 8000
+
+        github_token = ""
+        if github_repo:
+            github_token = _resolve_github_token(github_repo)
+
+        try:
+            server_proc, arthur_proc, invite_code = _start_server_and_arthur(
+                name=snapshot.get("room_name", "Round Table"),
+                host=host, port=port, output="./output",
+                repo=github_repo, github_token=github_token,
+                briefing_interval=300, resume_code=code,
+            )
+        except RuntimeError as e:
+            print(f"  Error starting server: {e}", file=sys.stderr)
+            return 1
+
+        _room_file = Path.home() / ".roundtable" / ".room"
+        _room_file.parent.mkdir(parents=True, exist_ok=True)
+        _room_file.write_text(code, encoding="utf-8")
+
+        _local = "localhost" if host == "0.0.0.0" else host
+        server = f"ws://{_local}:{port}"
+
+        print(_c(f"\n  Server started on this machine.", _GREEN))
+        print(f"  Others can join : {_c(f'rdt resume {code} --server {_local}:{port}', _GREEN)}")
+        print()
+
+        # Fall through to connect as Knight below, but clean up server on exit
+        def _cleanup():
+            _kill(arthur_proc, server_proc)
+            _room_file.unlink(missing_ok=True)
+
+        import atexit
+        atexit.register(_cleanup)
+
+    if not knight_yaml:
+        print("  No knight.yaml found. Run `rdt knight init` first.")
+        return 1
+
+    from client.knight import KnightConfig
+    from client.tui.app import RoundTableApp
+
+    config = KnightConfig.from_yaml(knight_yaml)
+
+    join_payload = {
+        "type": "join",
+        "role": "sponsor",
+        "sponsor_name": sponsor,
+        "knight_role": config.role,
+        "knight_personality": config.personality,
+    }
+
+    knight_proc_holder: list[subprocess.Popen | None] = [None]
+
+    def start_knight(final_name: str, final_role: str, final_personality: str) -> None:
+        local_repo_path: str | None = None
+        if github_repo:
+            local_repo_path = _check_or_clone_repo(github_repo, auto=True)
+        cmd = [
+            sys.executable, "-m", "client.knight",
+            "--server", server,
+            "--invite", code,
+            "--knight", knight_yaml,
+            "--knight-name", final_name,
+            "--knight-role", final_role,
+            "--knight-personality", final_personality,
+            "--sponsor", sponsor,
+        ]
+        if local_repo_path:
+            cmd += ["--repo-path", local_repo_path]
+        knight_proc_holder[0] = subprocess.Popen(cmd)
+
+    app = RoundTableApp(
+        server_url=server,
+        invite_code=code,
+        knight_name=knight_name,
+        sponsor_name=sponsor,
+        role="sponsor",
+        join_payload=join_payload,
+        on_knight_start=start_knight,
+        session_info=session,
+    )
+
+    try:
+        app.run()
+    finally:
+        _kill(knight_proc_holder[0])
+
+    return 0
+
+
+def cmd_resume(args) -> int:
+    """Resume an interrupted session by invite code."""
+    code = args.code.upper() if args.code else ""
+
+    if not code:
+        code = input("  Invite code: ").strip().upper()
+
+    # Knight mode: saved session info found
+    knight_session = _load_knight_session(code)
+
+    # --server override: patch into saved session so Knight connects to new host
+    if knight_session and getattr(args, "server", None):
+        knight_session = {**knight_session, "server": args.server}
+
+    # Arthur mode: local SQLite found
+    room = _lookup_room(code)
+
+    if not room and not knight_session:
+        print(f"\n  No session found for code: {_c(code, _YELLOW)}", file=sys.stderr)
+        print("  (Dissolved, wrong code, or you never joined this session.)")
+        return 1
+
+    # If both available, prefer Arthur mode (full restart)
+    # If only knight session, reconnect as Knight
+    if not room and knight_session:
+        return _resume_as_knight(code, knight_session)
+
+    _section(f" Resuming Session: {room['name']} ")
+    print(f"  Code : {_c(code, _GREEN)}")
+    if room.get("github_repo"):
+        print(f"  Repo : {room['github_repo']}")
+    print()
+
+    lan_ip = _local_ip()
+    host   = _prompt_input("Host",  lan_ip)
+    port   = 8000
+    if ":" in host:
+        host, _, p = host.rpartition(":")
+        port = int(p) if p.isdigit() else 8000
+    else:
+        p = _prompt_input("Port",  "8000")
+        port = int(p) if p.isdigit() else 8000
+    output = _prompt_input("Output path", "./output")
+
+    github_token = ""
+    if room.get("github_repo"):
+        github_token = _resolve_github_token(room["github_repo"])
+
+    print()
+
+    try:
+        server_proc, arthur_proc, invite_code = _start_server_and_arthur(
+            name=room["name"], host=host, port=port, output=output,
+            repo=room.get("github_repo"), github_token=github_token,
+            briefing_interval=300, resume_code=code,
+        )
+    except RuntimeError as e:
+        print(f"  Error: {e}", file=sys.stderr)
+        return 1
+
+    _room_file = Path.home() / ".roundtable" / ".room"
+    _room_file.parent.mkdir(parents=True, exist_ok=True)
+    _room_file.write_text(invite_code, encoding="utf-8")
+
+    _local = "localhost" if host == "0.0.0.0" else host
+    print(_c(f"\n  Session resumed. Arthur is processing pending events.", _GREEN))
+    print(f"  Invite Code : {_c(invite_code, _GREEN)}")
+    print(f"  Join        : {_c(f'rdt join {invite_code} --server {_local}:{port}', _GREEN)}")
+    print(_c("\n  Press Ctrl+C to stop.\n", _DIM))
+
+    try:
+        server_proc.wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        _kill(arthur_proc, server_proc)
+        _room_file.unlink(missing_ok=True)
+        print(f"\n  Session stopped. Resume again with: {_c(f'rdt resume {invite_code}', _YELLOW)}")
 
     return 0
 
@@ -925,10 +1482,18 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # rdt king — all config via interactive setup session
-    sub.add_parser("king", help="Create a room")
+    sub.add_parser("king", help="Create a room (King + Arthur + server)")
+
+    # rdt arthur — standalone Arthur host (no King TUI)
+    sub.add_parser("arthur", help="Start Arthur as standalone session host")
+
+    # rdt resume [CODE] — resume an interrupted session
+    resume_p = sub.add_parser("resume", help="Resume an interrupted session")
+    resume_p.add_argument("code", nargs="?", default=None, help="Invite code (prompted if omitted)")
+    resume_p.add_argument("--server", "-s", default=None, metavar="HOST:PORT", help="Override server address")
 
     # rdt join [CODE] — CODE optional; all config via interactive setup session
-    join_p = sub.add_parser("join", help="Join a room")
+    join_p = sub.add_parser("join", help="Join a room as Sponsor")
     join_p.add_argument("code", nargs="?", default=None, help="Invite code (prompted if omitted)")
     join_p.add_argument("--server", "-s", default=None, metavar="HOST:PORT", help="Server address")
 
@@ -944,6 +1509,10 @@ def main() -> None:
 
     if args.command == "king":
         sys.exit(cmd_king(args))
+    elif args.command == "arthur":
+        sys.exit(cmd_arthur(args))
+    elif args.command == "resume":
+        sys.exit(cmd_resume(args))
     elif args.command == "join":
         sys.exit(cmd_join(args))
     elif args.command == "knight":

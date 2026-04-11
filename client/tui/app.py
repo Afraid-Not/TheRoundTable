@@ -40,6 +40,7 @@ _KING_COMMANDS: dict[str, str] = {
     "/phase-done": "push current phase to GitHub",
     "/dissolve":   "close the room and export",
     "/briefing":   "request Arthur progress briefing",
+    "/sprint":     "trigger sprint planning manually",
     "/human":      "switch to human input mode",
     "/knight":     "switch to knight input mode",
     "/code":       "print invite code",
@@ -48,6 +49,7 @@ _KING_COMMANDS: dict[str, str] = {
 }
 
 _SPONSOR_COMMANDS: dict[str, str] = {
+    "/done":     "report current todo complete to Arthur — /done [optional summary]",
     "/human":    "switch to human input mode",
     "/knight":   "switch to knight input mode",
     "/briefing": "request Arthur progress briefing",
@@ -150,6 +152,7 @@ class RoundTableApp:
         role: str,
         join_payload: dict,
         on_knight_start: Callable | None = None,
+        session_info: dict | None = None,
     ):
         self.server_url = server_url
         self.invite_code = invite_code
@@ -158,6 +161,7 @@ class RoundTableApp:
         self.role = role
         self.join_payload = join_payload
         self._on_knight_start = on_knight_start
+        self._session_info = session_info  # saved to disk on join_approved
 
         self._ws = None
         self._session: PromptSession | None = None
@@ -167,6 +171,24 @@ class RoundTableApp:
         self._init_in_progress = False
         self._pending_join: dict | None = None  # pending sponsor join request (King side)
         self._running = True
+        self._knight_name = knight_name  # shorthand alias used in todo reporting
+        self._current_todo_id: int = 0   # updated when todo_assign / sprint_start arrives
+
+    # ── session persistence ───────────────────────────────────────────────────
+
+    def _save_session(self) -> None:
+        """Save session info to ~/.roundtable/sessions/{code}.json on approval."""
+        if self.role != "sponsor" or not self._session_info:
+            return
+        import json as _json
+        from pathlib import Path as _P
+        from datetime import datetime as _dt
+        sessions_dir = _P.home() / ".roundtable" / "sessions"
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        data = {**self._session_info, "joined_at": _dt.now().isoformat()}
+        (sessions_dir / f"{self.invite_code}.json").write_text(
+            _json.dumps(data, indent=2), encoding="utf-8"
+        )
 
     # ── public entry point ────────────────────────────────────────────────────
 
@@ -323,6 +345,7 @@ class RoundTableApp:
 
         elif t == "join_approved":
             _sys("You have been granted entry to the round table.")
+            self._save_session()
             if self._on_knight_start:
                 role_val = self.join_payload.get("knight_role", "")
                 personality = self.join_payload.get("knight_personality", "")
@@ -390,6 +413,33 @@ class RoundTableApp:
             dm_to = msg.get("to", "")
             label = f"DM {sender} → {dm_to}" if dm_to else sender
             _msg(label, content, _BLU)
+
+        elif t == "todo_assign":
+            if msg.get("knight_name") == self._knight_name:
+                self._current_todo_id = msg.get("todo_id", 0)
+                task = msg.get("task", "")
+                prefix = "◆ [RESUMED TASK]" if msg.get("resumed") else "◆ [TASK]"
+                _p(f"{_DIM}[{_ts()}]{_R} {_CYA}{prefix} {task}{_R}")
+
+        elif t == "sprint_start":
+            number = msg.get("number", 1)
+            todos = msg.get("todos", [])
+            my_todo = next(
+                (td for td in todos if td.get("knight_name") == self._knight_name),
+                None,
+            )
+            if my_todo:
+                self._current_todo_id = my_todo.get("todo_id", 0)
+            n = len(todos)
+            _sys(f"Sprint {number} started — {n} todo{'s' if n != 1 else ''} assigned")
+
+        elif t == "sprint_retro":
+            self._current_todo_id = 0
+            _sys("Sprint retrospective — all Knights finished")
+
+        elif t == "git_committed":
+            commit_hash = msg.get("commit_hash", "")
+            _sys(f"Git committed: {commit_hash}")
 
     # ── input handling ────────────────────────────────────────────────────────
 
@@ -540,6 +590,16 @@ class RoundTableApp:
             await self._send_quest(text)
             return
 
+        if cmd == "/done":
+            await self._send_todo_done(text)
+            return
+
+        if cmd == "/sprint":
+            if self._ws:
+                await self._ws.send(json.dumps({"type": "sprint_planning_request"}))
+                _sys("Sprint planning requested.")
+            return
+
         _sys(f"Unknown command: {cmd}. Type /help for help.")
 
     async def _send_quest(self, text: str) -> None:
@@ -574,6 +634,18 @@ class RoundTableApp:
             await self._ws.send(json.dumps(payload))
         time_note = f" ⏱{_fmt_time(time_limit)}" if time_limit else ""
         _msg("King", f"Quest issued: [{quest_type}] {title}{time_note}", _GRN)
+
+    async def _send_todo_done(self, text: str) -> None:
+        summary = text[len("/done"):].strip()
+        payload = {
+            "type": "todo_done",
+            "knight_name": self._knight_name,
+            "todo_id": self._current_todo_id,
+            "summary": summary,
+        }
+        if self._ws:
+            await self._ws.send(json.dumps(payload))
+        _sys("Reported to Arthur: todo complete")
 
     async def _send_knight(self, text: str) -> None:
         if ":" in text:

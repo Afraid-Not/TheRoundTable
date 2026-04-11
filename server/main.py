@@ -150,6 +150,69 @@ async def get_room(invite_code: str):
     return dict(row)
 
 
+@app.get("/rooms/{invite_code}/sprints")
+async def get_room_sprints(invite_code: str):
+    async with get_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM room WHERE invite_code = ? AND dissolved_at IS NULL",
+            (invite_code,),
+        )
+        room = await cur.fetchone()
+        if not room:
+            raise HTTPException(404, "Room not found")
+        room_id = room["id"]
+
+        cur2 = await db.execute(
+            "SELECT id, number, status, created_at, started_at FROM sprints WHERE room_id = ? ORDER BY number",
+            (room_id,),
+        )
+        sprints = [dict(r) for r in await cur2.fetchall()]
+
+        current = next((s for s in reversed(sprints) if s["status"] == "active"), None)
+        if current is None and sprints:
+            current = sprints[-1]
+
+        todos = []
+        if current:
+            cur3 = await db.execute(
+                "SELECT id, knight_name, task, status, assigned_at, started_at, done_at FROM todos WHERE sprint_id = ?",
+                (current["id"],),
+            )
+            todos = [dict(r) for r in await cur3.fetchall()]
+
+    return {"sprints": sprints, "current": current, "todos": todos}
+
+
+@app.get("/rooms/{invite_code}/todos")
+async def get_room_todos(invite_code: str):
+    async with get_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM room WHERE invite_code = ? AND dissolved_at IS NULL",
+            (invite_code,),
+        )
+        room = await cur.fetchone()
+        if not room:
+            raise HTTPException(404, "Room not found")
+        room_id = room["id"]
+
+        # find active sprint
+        cur2 = await db.execute(
+            "SELECT id FROM sprints WHERE room_id = ? AND status = 'active' ORDER BY number DESC LIMIT 1",
+            (room_id,),
+        )
+        sprint = await cur2.fetchone()
+        if not sprint:
+            return {"todos": []}
+
+        cur3 = await db.execute(
+            "SELECT id, knight_name, task, status, assigned_at, started_at, done_at FROM todos WHERE sprint_id = ?",
+            (sprint["id"],),
+        )
+        todos = [dict(r) for r in await cur3.fetchall()]
+
+    return {"todos": todos}
+
+
 # ---------------------------------------------------------------------------
 # WebSocket — /ws/{invite_code}
 #
@@ -321,6 +384,29 @@ async def _websocket_handler(ws: WebSocket, invite_code: str):
                     "sections": assigned,
                 })
 
+        # Re-send pending/in_progress todo on reconnect so Knight knows their task
+        async with get_db() as db:
+            cur = await db.execute(
+                """SELECT t.id, t.task, t.sprint_id, s.number as sprint_number
+                   FROM todos t
+                   JOIN sprints s ON s.id = t.sprint_id
+                   WHERE t.knight_name = ? AND t.status IN ('pending', 'in_progress')
+                   AND s.room_id = ? AND s.status IN ('active', 'planning')
+                   ORDER BY t.id DESC LIMIT 1""",
+                (knight_name, room_id),
+            )
+            pending_todo = await cur.fetchone()
+        if pending_todo:
+            await ws.send_json({
+                "type": "todo_assign",
+                "knight_name": knight_name,
+                "todo_id": pending_todo["id"],
+                "task": pending_todo["task"],
+                "sprint_id": pending_todo["sprint_id"],
+                "sprint_number": pending_todo["sprint_number"],
+                "resumed": True,
+            })
+
     try:
         while True:
             data = await ws.receive_json()
@@ -442,6 +528,12 @@ async def _handle_message(
         )
         await _push_arthur_event(room_id, "role_proposal", {
             "trigger": "quest_started",
+            "quest_id": quest_id,
+            "title": data["title"],
+            "description": data.get("description", ""),
+            "type": data["quest_type"],
+        })
+        await _push_arthur_event(room_id, "sprint_planning", {
             "quest_id": quest_id,
             "title": data["title"],
             "description": data.get("description", ""),
@@ -785,6 +877,184 @@ async def _handle_message(
             )
             await db.commit()
 
+    elif msg_type == "todo_done":
+        knight_name_td = data.get("knight_name", label)
+        todo_id = data.get("todo_id")
+        summary_td = data.get("summary", "")
+        if not todo_id:
+            return
+
+        async with db_factory() as db:
+            cur = await db.execute("SELECT sprint_id, status FROM todos WHERE id = ?", (todo_id,))
+            todo_row = await cur.fetchone()
+
+        if not todo_row:
+            return  # todo not found — ignore gracefully
+
+        sprint_id = todo_row["sprint_id"]
+
+        async with db_factory() as db:
+            await db.execute(
+                "UPDATE todos SET status='done', done_at=datetime('now') WHERE id = ?",
+                (todo_id,),
+            )
+            await db.commit()
+
+        session_id = await _get_active_session(room_id)
+        async with db_factory() as db:
+            await db.execute(
+                """INSERT INTO messages (session_id, log_type, sender_id, sender_label, content)
+                   VALUES (?, 'system', ?, ?, ?)""",
+                (session_id, participant_id, label, f"{knight_name_td} completed todo #{todo_id}"),
+            )
+            await db.commit()
+
+        await _push_arthur_event(room_id, "todo_done", {
+            "knight_name": knight_name_td,
+            "todo_id": todo_id,
+            "summary": summary_td,
+            "sprint_id": sprint_id,
+        })
+
+        # check if all todos for the sprint are done
+        async with db_factory() as db:
+            cur = await db.execute(
+                "SELECT COUNT(*) as total, SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) as done_count FROM todos WHERE sprint_id = ?",
+                (sprint_id,),
+            )
+            counts = await cur.fetchone()
+        if counts and counts["total"] > 0 and counts["total"] == counts["done_count"]:
+            await _push_arthur_event(room_id, "sprint_done", {"sprint_id": sprint_id})
+
+        # notify Arthur
+        arthur_pid = await _get_arthur_pid(room_id)
+        if arthur_pid:
+            await manager.send(arthur_pid, {
+                "type": "todo_done_notify",
+                "knight_name": knight_name_td,
+                "todo_id": todo_id,
+                "summary": summary_td,
+            })
+
+        # broadcast to room
+        await manager.broadcast(room_id, {
+            "type": "system",
+            "content": f"{knight_name_td} completed their task.",
+            "ts": datetime.utcnow().isoformat(),
+        })
+
+    elif msg_type == "sprint_start" and role == "arthur":
+        sprint_id_ss = data.get("sprint_id")
+        number_ss = data.get("number", 1)
+        todos_ss = data.get("todos", [])
+
+        if sprint_id_ss:
+            async with db_factory() as db:
+                await db.execute(
+                    "UPDATE sprints SET status='active', started_at=datetime('now') WHERE id = ?",
+                    (sprint_id_ss,),
+                )
+                await db.commit()
+
+        await manager.broadcast(room_id, {
+            "type": "sprint_start",
+            "sprint_id": sprint_id_ss,
+            "number": number_ss,
+            "todos": todos_ss,
+        })
+
+        # send individual todo_assign to each targeted Knight
+        for todo_item in todos_ss:
+            target_kname = todo_item.get("knight_name")
+            if not target_kname:
+                continue
+            async with db_factory() as db:
+                cur = await db.execute(
+                    "SELECT id FROM participants WHERE room_id=? AND knight_name=? AND left_at IS NULL",
+                    (room_id, target_kname),
+                )
+                target_row = await cur.fetchone()
+            if target_row:
+                await manager.send(target_row["id"], {
+                    "type": "todo_assign",
+                    "knight_name": target_kname,
+                    "todo_id": todo_item.get("todo_id"),
+                    "task": todo_item.get("task", ""),
+                })
+
+    elif msg_type == "todo_assign" and role == "arthur":
+        target_kname_ta = data.get("knight_name")
+        todo_id_ta = data.get("todo_id")
+        task_ta = data.get("task", "")
+        if not target_kname_ta:
+            return
+
+        async with db_factory() as db:
+            cur = await db.execute(
+                "SELECT id FROM participants WHERE room_id=? AND knight_name=? AND left_at IS NULL",
+                (room_id, target_kname_ta),
+            )
+            target_row = await cur.fetchone()
+
+        if target_row:
+            await manager.send(target_row["id"], {
+                "type": "todo_assign",
+                "knight_name": target_kname_ta,
+                "todo_id": todo_id_ta,
+                "task": task_ta,
+            })
+
+        if todo_id_ta:
+            async with db_factory() as db:
+                await db.execute(
+                    "UPDATE todos SET status='in_progress', started_at=datetime('now') WHERE id = ?",
+                    (todo_id_ta,),
+                )
+                await db.commit()
+
+    elif msg_type == "sprint_retro" and role == "arthur":
+        sprint_id_sr = data.get("sprint_id")
+        if sprint_id_sr:
+            async with db_factory() as db:
+                await db.execute(
+                    "UPDATE sprints SET status='retro' WHERE id = ?",
+                    (sprint_id_sr,),
+                )
+                await db.commit()
+        await manager.broadcast(room_id, dict(data))
+
+    elif msg_type == "git_committed" and role == "arthur":
+        content_gc = data.get("content", "Git commit completed.")
+        session_id = await _get_active_session(room_id)
+        async with db_factory() as db:
+            await db.execute(
+                """INSERT INTO messages (session_id, log_type, sender_id, sender_label, content)
+                   VALUES (?, 'system', ?, 'Arthur', ?)""",
+                (session_id, participant_id, content_gc),
+            )
+            await db.commit()
+        await manager.broadcast(room_id, {
+            "type": "git_committed",
+            "content": content_gc,
+            "ts": datetime.utcnow().isoformat(),
+        })
+
+    elif msg_type == "sprint_planning_request" and role == "king":
+        async with db_factory() as db:
+            cur = await db.execute(
+                "SELECT id FROM quests WHERE room_id=? AND status='active' ORDER BY created_at DESC LIMIT 1",
+                (room_id,),
+            )
+            active_quest = await cur.fetchone()
+        await _push_arthur_event(room_id, "sprint_planning", {
+            "quest_id": active_quest["id"] if active_quest else None,
+        })
+        await manager.send(participant_id, {
+            "type": "system",
+            "content": "Arthur is planning the sprint...",
+            "ts": datetime.utcnow().isoformat(),
+        })
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -955,6 +1225,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", default="./output", metavar="DIR", help="Output directory for exports (default: ./output)")
     parser.add_argument("--github-repo", default="", help="GitHub repo URL")
     parser.add_argument("--github-token", default="", help="GitHub token")
+    parser.add_argument("--resume-code", default="", help="Resume existing session with this invite code")
     args = parser.parse_args()
 
     import server.main as _self
@@ -962,16 +1233,9 @@ if __name__ == "__main__":
     _self.GITHUB_REPO = args.github_repo or ""
     _self.GITHUB_TOKEN = args.github_token or ""
 
-    # auto-create room on server start
+    # auto-create or resume room on server start
     async def _bootstrap():
         await init_db()
-        async with get_db() as db:
-            invite_code = secrets.token_hex(4).upper()  # 8 hex chars, alphanumeric only
-            cursor = await db.execute(
-                "INSERT INTO room (name, invite_code, github_repo, github_token) VALUES (?, ?, ?, ?)",
-                (args.name, invite_code, args.github_repo or None, args.github_token or None),
-            )
-            await db.commit()
 
         # detect IP for external access
         import socket
@@ -984,7 +1248,44 @@ if __name__ == "__main__":
         except Exception:
             pass
 
-        print(f"\n  Room : {args.name}", flush=True)
+        if args.resume_code:
+            # Resume existing room
+            async with get_db() as db:
+                cur = await db.execute(
+                    "SELECT id, name, github_repo, github_token FROM room WHERE invite_code = ? AND dissolved_at IS NULL",
+                    (args.resume_code,),
+                )
+                row = await cur.fetchone()
+                if not row:
+                    print(f"  ERROR: No active session found for code: {args.resume_code}", flush=True)
+                    print(f"  Code : INVALID", flush=True)
+                    return
+                room_name = row["name"]
+                gh_repo = row["github_repo"] or ""
+                gh_token = row["github_token"] or ""
+                # Mark all previous participants as left so they can cleanly rejoin
+                await db.execute(
+                    "UPDATE participants SET left_at = datetime('now') WHERE room_id = ? AND left_at IS NULL",
+                    (row["id"],),
+                )
+                await db.commit()
+            invite_code = args.resume_code
+            if gh_repo and not _self.GITHUB_REPO:
+                _self.GITHUB_REPO = gh_repo
+            if gh_token and not _self.GITHUB_TOKEN:
+                _self.GITHUB_TOKEN = gh_token
+            print(f"\n  Room : {room_name} (resumed)", flush=True)
+        else:
+            # Create new room
+            async with get_db() as db:
+                invite_code = secrets.token_hex(4).upper()  # 8 hex chars, alphanumeric only
+                await db.execute(
+                    "INSERT INTO room (name, invite_code, github_repo, github_token) VALUES (?, ?, ?, ?)",
+                    (args.name, invite_code, args.github_repo or None, args.github_token or None),
+                )
+                await db.commit()
+            print(f"\n  Room : {args.name}", flush=True)
+
         print(f"  Code : {invite_code}", flush=True)
         print(f"  LAN  : ws://{local_ip}:{args.port}", flush=True)
         if args.host == "0.0.0.0":

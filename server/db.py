@@ -25,12 +25,66 @@ async def init_db():
             "ALTER TABLE room ADD COLUMN github_repo TEXT DEFAULT NULL",
             "ALTER TABLE room ADD COLUMN github_token TEXT DEFAULT NULL",
             "ALTER TABLE quests ADD COLUMN phase_number INTEGER DEFAULT 1",
+            # Sprint/Todo migration
+            """CREATE TABLE IF NOT EXISTS sprints (
+                id          INTEGER PRIMARY KEY,
+                room_id     INTEGER NOT NULL REFERENCES room(id),
+                quest_id    INTEGER REFERENCES quests(id),
+                number      INTEGER NOT NULL DEFAULT 1,
+                status      TEXT    NOT NULL DEFAULT 'planning'
+                                CHECK(status IN ('planning', 'active', 'retro', 'done')),
+                retro_summary TEXT,
+                created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+                started_at  TEXT,
+                completed_at TEXT
+            )""",
+            """CREATE TABLE IF NOT EXISTS todos (
+                id              INTEGER PRIMARY KEY,
+                sprint_id       INTEGER NOT NULL REFERENCES sprints(id),
+                knight_name     TEXT    NOT NULL,
+                task            TEXT    NOT NULL,
+                status          TEXT    NOT NULL DEFAULT 'pending'
+                                    CHECK(status IN ('pending', 'in_progress', 'done')),
+                assigned_at     TEXT    NOT NULL DEFAULT (datetime('now')),
+                started_at      TEXT,
+                done_at         TEXT
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_sprints_room ON sprints(room_id)",
+            "CREATE INDEX IF NOT EXISTS idx_todos_sprint ON todos(sprint_id)",
+            "CREATE INDEX IF NOT EXISTS idx_todos_knight ON todos(knight_name)",
+            # arthur_events: add sprint_done event type
+            """ALTER TABLE arthur_events RENAME TO arthur_events_old""",
         ]:
             try:
                 await db.execute(stmt)
                 await db.commit()
             except Exception:
-                pass  # already exists
+                pass  # already exists or not applicable
+
+        # Recreate arthur_events with expanded event types (if old table exists)
+        try:
+            cur = await db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='arthur_events_old'")
+            if await cur.fetchone():
+                await db.executescript("""
+                    CREATE TABLE IF NOT EXISTS arthur_events (
+                        id          INTEGER PRIMARY KEY,
+                        quest_id    INTEGER REFERENCES quests(id),
+                        event_type  TEXT    NOT NULL,
+                        payload     TEXT    NOT NULL DEFAULT '{}',
+                        status      TEXT    NOT NULL DEFAULT 'pending'
+                                        CHECK(status IN ('pending', 'processing', 'done')),
+                        created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+                        processed_at TEXT
+                    );
+                    INSERT OR IGNORE INTO arthur_events
+                        SELECT id, quest_id, event_type, payload, status, created_at, processed_at
+                        FROM arthur_events_old;
+                    DROP TABLE arthur_events_old;
+                    CREATE INDEX IF NOT EXISTS idx_arthur_events_status ON arthur_events(status);
+                """)
+                await db.commit()
+        except Exception:
+            pass
 
 
 SCHEMA = """
@@ -106,16 +160,12 @@ CREATE TABLE IF NOT EXISTS canvas (
 
 -- Arthur trigger event queue
 -- Arthur polls this table to fetch events to process
+-- event_type: role_proposal | conflict_detected | session_closed | briefing_request
+--             canvas_overwrite | sprint_planning | sprint_done | todo_done | todo_assigned
 CREATE TABLE IF NOT EXISTS arthur_events (
     id          INTEGER PRIMARY KEY,
-    quest_id    INTEGER NOT NULL REFERENCES quests(id),
-    event_type  TEXT    NOT NULL CHECK(event_type IN (
-                    'role_proposal',    -- Knight proposes a role
-                    'conflict_detected',-- role/work conflict detected
-                    'session_closed',   -- session ended
-                    'briefing_request', -- King/Sponsor requested a briefing
-                    'canvas_overwrite'  -- Canvas overwrite attempt
-                )),
+    quest_id    INTEGER REFERENCES quests(id),
+    event_type  TEXT    NOT NULL,
     payload     TEXT    NOT NULL DEFAULT '{}',  -- JSON
     status      TEXT    NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'processing', 'done')),
     created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
@@ -135,6 +185,33 @@ CREATE TABLE IF NOT EXISTS approvals (
     resolved_at TEXT
 );
 
+-- Sprints (agile sprint lifecycle)
+CREATE TABLE IF NOT EXISTS sprints (
+    id              INTEGER PRIMARY KEY,
+    room_id         INTEGER NOT NULL REFERENCES room(id),
+    quest_id        INTEGER REFERENCES quests(id),
+    number          INTEGER NOT NULL DEFAULT 1,
+    status          TEXT    NOT NULL DEFAULT 'planning'
+                        CHECK(status IN ('planning', 'active', 'retro', 'done')),
+    retro_summary   TEXT,
+    created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+    started_at      TEXT,
+    completed_at    TEXT
+);
+
+-- Todos (per-Knight task items within a sprint)
+CREATE TABLE IF NOT EXISTS todos (
+    id          INTEGER PRIMARY KEY,
+    sprint_id   INTEGER NOT NULL REFERENCES sprints(id),
+    knight_name TEXT    NOT NULL,
+    task        TEXT    NOT NULL,
+    status      TEXT    NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending', 'in_progress', 'done')),
+    assigned_at TEXT    NOT NULL DEFAULT (datetime('now')),
+    started_at  TEXT,
+    done_at     TEXT
+);
+
 -- Indexes
 CREATE INDEX IF NOT EXISTS idx_messages_session  ON messages(session_id);
 CREATE INDEX IF NOT EXISTS idx_messages_log_type ON messages(log_type);
@@ -142,4 +219,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_target   ON messages(target_id);
 CREATE INDEX IF NOT EXISTS idx_canvas_quest      ON canvas(quest_id);
 CREATE INDEX IF NOT EXISTS idx_arthur_events_status ON arthur_events(status);
 CREATE INDEX IF NOT EXISTS idx_approvals_room    ON approvals(room_id);
+CREATE INDEX IF NOT EXISTS idx_sprints_room      ON sprints(room_id);
+CREATE INDEX IF NOT EXISTS idx_todos_sprint      ON todos(sprint_id);
+CREATE INDEX IF NOT EXISTS idx_todos_knight      ON todos(knight_name);
 """

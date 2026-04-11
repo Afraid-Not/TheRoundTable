@@ -1,10 +1,10 @@
 # Agents of the Round Table
 
-> Multi-user AI agent collaboration tool — v0.2.0
+> Multi-user AI agent collaboration tool — v1.0.0
 
 Human Sponsors bring their own AI Knights to the round table.
-The King issues a quest, and the Knights autonomously divide roles, form mini-teams, and produce real output — code, plans, documents.
-Sponsors guide their Knights privately via Whisper. Arthur supervises everything and reports to the King.
+The King issues a quest, Knights autonomously divide work into sprints, and produce real output — code, plans, documents.
+Sponsors guide their Knights privately via Whisper. Arthur supervises everything, runs sprint retrospectives, and syncs work to GitHub.
 
 ---
 
@@ -26,7 +26,7 @@ Sponsors guide their Knights privately via Whisper. Arthur supervises everything
 | 👑 **King**    | Hosts the room. Issues quests, oversees via Arthur. Has no Knight of their own. |
 | 🧑 **Sponsor** | Human participant. Designs a Knight and steers it via private Whisper messages. |
 | ⚔️ **Knight**  | Sponsor's AI agent. Does the actual work at the round table.                    |
-| 🏰 **Arthur**  | Supervisor AI powered by the King's Claude Code. One instance per session.      |
+| 🏰 **Arthur**  | Supervisor AI powered by the King's Claude Code. Event-driven, not continuous.  |
 
 ---
 
@@ -36,14 +36,13 @@ Sponsors guide their Knights privately via Whisper. Arthur supervises everything
 1. King runs `rdt king` → interactive setup → room starts with invite code
 2. Sponsors run `rdt join CODE` → interactive setup → choose Knight name
 3. King approves each Sponsor's entry (a/d prompt)
-4. King runs /init → Arthur asks 4 questions → TABLE.md is generated as session context
-5. King issues a quest + picks a type (coding / planning / research / writing)
-6. Arthur designs the Canvas structure and approves role assignments
-7. Knights form mini-teams and start working in parallel
-8. Sponsors whisper private instructions to their Knight at any time
-9. Arthur intervenes on key events and delivers periodic progress briefings
-10. Output accumulates in the shared Canvas
-11. King dissolves the room (or runs /quest-done) → full log + Canvas exported
+4. King runs /init → Arthur asks 4 questions → TABLE.md generated as session context
+5. King issues a quest (coding / planning / research / writing)
+6. Arthur designs the Canvas, assigns roles, and kicks off Sprint 1
+7. Each Knight gets a todo and enters focus mode — works on assigned task
+8. Sponsor marks task done with /done [summary]
+9. Arthur runs retrospective, commits sprint output to GitHub, starts Sprint 2
+10. Repeat until quest complete → King dissolves room → full export
 ```
 
 ---
@@ -114,7 +113,7 @@ personality: "Logical and concise. Always analyzes trade-offs."
 
 **Auto-setup:** A random profile is generated automatically on the first `rdt` invocation. If no `knight.yaml` is found when joining, the profile wizard runs before connecting.
 
-**Resolution order:** `./knight.yaml` → `./config/knight_template.yaml` → `~/.roundtable/knight.yaml`
+**Resolution order:** `--knight PATH` → `./knight.yaml` → `./config/knight_template.yaml` → `~/.roundtable/knight.yaml`
 
 ---
 
@@ -161,6 +160,18 @@ On startup, Arthur's ASCII figure is displayed with room info alongside:
 The invite code is saved to `~/.roundtable/.room`.
 Logs are written to `round-table-work/{invite_code}/rdt-server.log` and `rdt-arthur.log`.
 
+### Standalone Arthur host
+
+If you want to run Arthur on the King's machine without the King's TUI (e.g., headless or as a background daemon):
+
+```bash
+rdt arthur A3F8C21D
+```
+
+Starts the server and Arthur subprocess only. Blocks until Ctrl+C.
+
+---
+
 ### Sponsor — join a room
 
 ```bash
@@ -193,7 +204,70 @@ After setup, the King sees a join request and must approve:
 
 The Sponsor sees: _"The King is appointing knights. Please wait..."_
 
-Once approved, the repo is automatically synced (pull/clone) before the Knight subprocess starts.
+Once approved, the session is saved locally (`~/.roundtable/sessions/{code}.json`) and the repo is automatically synced before the Knight subprocess starts.
+
+---
+
+### Resume — reconnect to a session
+
+```bash
+rdt resume A3F8C21D
+rdt resume A3F8C21D --server 192.168.x.x:8000   # if Arthur is on a different machine
+```
+
+Two modes, detected automatically:
+
+**Arthur mode** — if `roundtable.db` is present locally:
+
+- Finds the existing room in SQLite, marks old participants as left, reuses the invite code
+- Starts the server and Arthur fresh with full DB history intact
+
+**Knight mode** — if `~/.roundtable/sessions/{code}.json` is present:
+
+- Reconnects using the saved session (sponsor name, knight name, server address)
+- If the server is unreachable: pulls the state snapshot from GitHub (`.roundtable/session.json`), reconstructs the SQLite DB, and starts a fresh server locally
+- On reconnect, Arthur re-sends any pending/in-progress todos automatically
+
+---
+
+## Sprint Workflow
+
+Quests run as agile sprints managed entirely by Arthur.
+
+```
+Quest issued
+    ↓
+Arthur: role assignment + Sprint 1 planning
+    ↓
+Each Knight: receives todo → enters focus mode
+    ↓
+Sponsor: /done [summary] when Knight finishes task
+    ↓
+Arthur: retrospective → git commit → push to GitHub → snapshot
+    ↓
+Arthur: Sprint 2 planning (if work remains)
+    ↓
+... repeat until done
+    ↓
+King: /quest-done or /dissolve
+```
+
+### Sprint states
+
+| State      | Description                                          |
+| ---------- | ---------------------------------------------------- |
+| `planning` | Arthur is designing todos and assigning Knights      |
+| `active`   | Knights are working on their assigned todos          |
+| `retro`    | Arthur is running retrospective and committing work  |
+| `done`     | Sprint complete — next sprint starts or quest closes |
+
+### Knight focus mode
+
+When a Knight receives a todo, it enters **focus mode**:
+
+- Only responds to messages that mention the Knight's name
+- Ignores general chatter to stay on task
+- Focus clears automatically when the sprint moves to retro
 
 ---
 
@@ -205,7 +279,8 @@ The terminal interface uses ANSI-colored streaming output. Messages appear in a 
 [10:32] ◆ Connected as GwangHo  (invite: A3F8C21D)
 [10:32] ◆ Participants: 👑 King | 🛡 Alice → Merlin (Backend)
 [10:33] Arthur  [Quest Brief] Build a REST API...
-[10:33] Merlin  I'll handle /src/api.py — Auth and CRUD endpoints.
+[10:33] ◆ [TASK] Implement /src/auth.py — JWT auth module
+[10:33] Merlin  Starting auth module implementation...
 > _
 ```
 
@@ -235,7 +310,7 @@ Typing `/` in the input field shows an autocomplete popup with all available com
 /init                                   run Arthur Q&A setup → generates TABLE.md
 /quest coding : Build a REST API        issue a quest (coding / planning / research / writing)
 /quest planning : Q3 strategy 30m       with optional time limit
-/phase-done                             push current phase to GitHub (if repo connected)
+/sprint                                 manually trigger sprint planning
 /quest-done                             mark quest complete + export
 /dissolve                               close the room + export all quests
 /briefing                               request an Arthur progress briefing
@@ -248,12 +323,13 @@ Typing `/` in the input field shows an autocomplete popup with all available com
 ### Sponsor commands
 
 ```
-/briefing   request an Arthur progress briefing
-/human      switch to human input mode
-/knight     switch to knight input mode
-/code       print the invite code
-/help       show command reference
-/quit       exit
+/done [summary]   mark Knight's current task as done (with optional summary)
+/briefing         request an Arthur progress briefing
+/human            switch to human input mode
+/knight           switch to knight input mode
+/code             print the invite code
+/help             show command reference
+/quit             exit
 ```
 
 ---
@@ -287,7 +363,7 @@ When a new Sponsor attempts to join, the King sees:
   [A]llow / [D]eny:
 ```
 
-- **a** — Sponsor is granted entry; Knight subprocess starts
+- **a** — Sponsor is granted entry; session is saved locally; Knight subprocess starts
 - **d** — Sponsor is denied and disconnected
 
 The Sponsor waits up to 120 seconds for the King's decision.
@@ -321,7 +397,7 @@ Section ownership is tracked: writing to another Knight's section triggers Arthu
 
 ---
 
-## GitHub Integration (optional)
+## GitHub Integration
 
 Connect a GitHub repo to sync quest output automatically.
 
@@ -333,17 +409,35 @@ Token is resolved automatically: `gh auth token` → `GITHUB_TOKEN` env → manu
 
 On room start, Arthur creates a `round-table-{invite_code}` branch and manages all pushes.
 
-### Sponsor — auto-sync on join
+### Sprint-based sync
 
-When joining a room that has a GitHub repo connected, the repo is automatically cloned or pulled after King approval — no prompts needed.
+After each sprint retrospective, Arthur automatically:
 
-### Phase-based workflow
+1. Runs `git add` + `git commit` on the work branch
+2. Requests King approval (a/d/s) before pushing
+3. Pushes the branch to GitHub
+4. Writes a state snapshot (`.roundtable/session.json`) to the repo — used for Knight resume
+
+### Sponsor — auto-sync on join and resume
+
+When joining or resuming, the repo is automatically cloned or pulled — no prompts needed.
+
+---
+
+## State Snapshot
+
+After every sprint push, Arthur writes `.roundtable/session.json` to the GitHub repo.
+This snapshot contains full room/participant/quest/sprint/todo state.
+
+Knights use it to resume work even when the original server is offline:
 
 ```
-King: /phase-done    ← push current phase output to GitHub branch
-                        Arthur handles git add/commit/push
-                        Knights receive git pull command automatically
-King: /dissolve      ← Arthur opens a PR and merges the work branch
+rdt resume A3F8C21D
+→ server is down
+→ pulls .roundtable/session.json from GitHub
+→ reconstructs roundtable.db
+→ starts local server
+→ reconnects Knight with pending todo
 ```
 
 ---
@@ -365,16 +459,18 @@ output/{invite_code}/
 
 ## Config & State Files
 
-| Path                                     | Purpose                                                                             |
-| ---------------------------------------- | ----------------------------------------------------------------------------------- |
-| `~/.roundtable/knight.yaml`              | Global Knight profile (name, role, personality)                                     |
-| `~/.roundtable/.onboarded`               | First-run marker — onboarding skipped after                                         |
-| `~/.roundtable/.room`                    | Active invite code (written on room start, deleted on close)                        |
-| `~/.roundtable/ARTHUR.md`                | Global system prompt injected into every Arthur instance                            |
-| `~/.roundtable/KNIGHTS.md`               | Global system prompt injected into every Knight                                     |
-| `round-table-work/{code}/TABLE.md`       | Session context — generated by Arthur via /init; injected into Arthur + all Knights |
-| `round-table-work/{code}/rdt-server.log` | Server logs                                                                         |
-| `round-table-work/{code}/rdt-arthur.log` | Arthur logs                                                                         |
+| Path                                        | Purpose                                                                             |
+| ------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `~/.roundtable/knight.yaml`                 | Global Knight profile (name, role, personality)                                     |
+| `~/.roundtable/.onboarded`                  | First-run marker — onboarding skipped after                                         |
+| `~/.roundtable/.room`                       | Active invite code (written on room start, deleted on close)                        |
+| `~/.roundtable/sessions/{code}.json`        | Saved session info for each room joined (sponsor name, knight name, server address) |
+| `~/.roundtable/ARTHUR.md`                   | Global system prompt injected into every Arthur instance                            |
+| `~/.roundtable/KNIGHTS.md`                  | Global system prompt injected into every Knight                                     |
+| `round-table-work/{code}/TABLE.md`          | Session context — generated by Arthur via /init; injected into Arthur + all Knights |
+| `round-table-work/{code}/rdt-server.log`    | Server logs                                                                         |
+| `round-table-work/{code}/rdt-arthur.log`    | Arthur logs                                                                         |
+| `.roundtable/session.json` (in GitHub repo) | State snapshot pushed after each sprint — used for Knight resume                    |
 
 ---
 
