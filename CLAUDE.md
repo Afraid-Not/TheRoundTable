@@ -269,7 +269,7 @@ Implemented as `cmd_resume()` in `cli.py`. Two modes detected automatically:
 
 - `_load_knight_session()` reads saved session (sponsor name, knight name, server URL)
 - If server reachable: reconnects directly
-- If server unreachable: `_pull_state_snapshot()` fetches `.roundtable/session.json` from GitHub clone, `_reconstruct_sqlite()` rebuilds `roundtable.db`, server started locally
+- If server unreachable: `_pull_state_snapshot()` fetches `round-table-work/{code}/session.json` from GitHub clone, `_reconstruct_sqlite()` rebuilds `roundtable.db`, server started locally
 - On reconnect: server queries `todos` for pending/in-progress item, sends `todo_assign` with `resumed: True`
 
 ### Knight profile management
@@ -490,9 +490,9 @@ feature/xxx  →  dev  →  (release)  →  main  [tag vx.x.x]
 - `~/.roundtable/ARTHUR.md` — optional global system prompt appended to every Arthur instance.
 - `~/.roundtable/KNIGHTS.md` — optional global system prompt appended to every Knight.
 - Repo sync (clone/pull) on `rdt join` happens **after King approval**, not before TUI start. Uses auto mode (no interactive prompts).
-- On `rdt resume` in Knight mode with dead server: pulls `.roundtable/session.json` from the GitHub repo (git clone to temp dir), reconstructs `roundtable.db` via `_reconstruct_sqlite()`, starts server locally.
+- On `rdt resume` in Knight mode with dead server: pulls `round-table-work/{code}/session.json` from the GitHub repo (git clone to temp dir), reconstructs `roundtable.db` via `_reconstruct_sqlite()`, starts server locally.
 - `_git_setup_clone()` in `arthur.py` does `git fetch + checkout + pull` when the clone already exists (handles resume sync).
-- `_push_state_snapshot()` writes `.roundtable/session.json` into the repo clone after every sprint push.
+- `_push_state_snapshot()` writes `round-table-work/{code}/session.json` into the repo clone after every sprint push.
 - On Knight reconnect: server queries `todos` for pending/in_progress todo belonging to that knight and re-sends `todo_assign` with `resumed: True`.
 - `arthur_events.event_type` has no CHECK constraint — dropped to allow new event types without migration.
 - Knight's `_focus_mode` flag: set `True` on `todo_assign`, cleared on `sprint_retro`. In focus mode, `knight_message` events are ignored unless the Knight's name is mentioned.

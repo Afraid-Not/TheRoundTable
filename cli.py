@@ -1141,7 +1141,7 @@ def _load_knight_session(code: str) -> dict | None:
 
 
 def _pull_state_snapshot(github_repo: str, code: str) -> dict | None:
-    """Clone/pull the repo and read .roundtable/session.json. Returns snapshot dict or None."""
+    """Clone/pull the repo and read round-table-work/{code}/session.json. Returns snapshot dict or None."""
     import json as _json, tempfile as _tmp
 
     print(f"  Pulling state snapshot from repo...", flush=True)
@@ -1154,9 +1154,9 @@ def _pull_state_snapshot(github_repo: str, code: str) -> dict | None:
         if r.returncode != 0:
             print(f"  Clone failed: {r.stderr[:200]}", file=sys.stderr)
             return None
-        snap_path = Path(tmp) / ".roundtable" / "session.json"
+        snap_path = Path(tmp) / "round-table-work" / code.upper() / "session.json"
         if not snap_path.exists():
-            print("  No state snapshot found in repo (.roundtable/session.json missing).", file=sys.stderr)
+            print(f"  No state snapshot found in repo (round-table-work/{code}/session.json missing).", file=sys.stderr)
             return None
         snap = _json.loads(snap_path.read_text(encoding="utf-8"))
         if snap.get("invite_code", "").upper() != code.upper():

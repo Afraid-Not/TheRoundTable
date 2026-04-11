@@ -1065,7 +1065,7 @@ Output only the retrospective text."""
         self, sprint_number: int, clone_dir: str, auth_remote: str, branch: str, loop
     ) -> None:
         """
-        Export a compact session.json snapshot to .roundtable/session.json in the repo,
+        Export a compact session.json snapshot to round-table-work/{code}/session.json in the repo,
         then commit + push it. This lets any approved Knight reconstruct state on resume.
         """
         if not self._room_id:
@@ -1079,12 +1079,13 @@ Output only the retrospective text."""
 
         def _write_and_push():
             import json as _json, os as _os
-            rt_dir = _os.path.join(clone_dir, ".roundtable")
-            _os.makedirs(rt_dir, exist_ok=True)
-            snap_path = _os.path.join(rt_dir, "session.json")
+            work_dir = _os.path.join(clone_dir, "round-table-work", self._invite_code)
+            _os.makedirs(work_dir, exist_ok=True)
+            snap_path = _os.path.join(work_dir, "session.json")
             with open(snap_path, "w", encoding="utf-8") as f:
                 _json.dump(snapshot, f, indent=2, ensure_ascii=False)
-            subprocess.run(["git", "-C", clone_dir, "add", ".roundtable/session.json"],
+            rel = f"round-table-work/{self._invite_code}/session.json"
+            subprocess.run(["git", "-C", clone_dir, "add", rel],
                            capture_output=True)
             subprocess.run(["git", "-C", clone_dir, "commit", "-m",
                             f"state: sprint {sprint_number} snapshot"],
