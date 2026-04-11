@@ -1048,8 +1048,18 @@ def _lookup_room(invite_code: str) -> dict | None:
             (invite_code.upper(),),
         )
         row = cur.fetchone()
+        if not row:
+            conn.close()
+            return None
+        row_dict = dict(row)
+        cur2 = conn.execute(
+            "SELECT sponsor_name FROM participants WHERE room_id = ? AND role = 'king' ORDER BY joined_at DESC LIMIT 1",
+            (row_dict["id"],),
+        )
+        king_row = cur2.fetchone()
+        row_dict["king_name"] = king_row["sponsor_name"] if king_row else "King"
         conn.close()
-        return dict(row) if row else None
+        return row_dict
     except Exception:
         return None
 
@@ -1403,19 +1413,39 @@ def cmd_resume(args) -> int:
     _room_file.write_text(invite_code, encoding="utf-8")
 
     _local = "localhost" if host == "0.0.0.0" else host
-    print(_c(f"\n  Session resumed. Arthur is processing pending events.", _GREEN))
-    print(f"  Invite Code : {_c(invite_code, _GREEN)}")
-    print(f"  Join        : {_c(f'rdt join {invite_code} --server {_local}:{port}', _GREEN)}")
-    print(_c("\n  Press Ctrl+C to stop.\n", _DIM))
+    server_url = f"ws://{_local}:{port}"
+
+    # Drain logs
+    _log_dir = Path("round-table-work") / invite_code
+    _log_dir.mkdir(parents=True, exist_ok=True)
+    threading.Thread(target=_drain, args=(server_proc, str(_log_dir / "rdt-server.log")), daemon=True).start()
+
+    time.sleep(0.5)
+
+    king_name = room.get("king_name") or "King"
+
+    from client.tui.app import RoundTableApp
+
+    join_payload = {
+        "type": "join",
+        "role": "king",
+        "sponsor_name": king_name,
+    }
+    app = RoundTableApp(
+        server_url=server_url,
+        invite_code=invite_code,
+        knight_name="",
+        sponsor_name=king_name,
+        role="king",
+        join_payload=join_payload,
+    )
 
     try:
-        server_proc.wait()
-    except KeyboardInterrupt:
-        pass
+        app.run()
     finally:
         _kill(arthur_proc, server_proc)
         _room_file.unlink(missing_ok=True)
-        print(f"\n  Session stopped. Resume again with: {_c(f'rdt resume {invite_code}', _YELLOW)}")
+        print(f"\n  Room '{room['name']}' closed. Resume again with: {_c(f'rdt resume {invite_code}', _YELLOW)}")
 
     return 0
 
