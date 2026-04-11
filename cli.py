@@ -61,6 +61,40 @@ def _auto_generate_knight() -> None:
     print(f"    Edit with: rdt knight init --force\n")
 
 
+def _pids_path(code: str) -> Path:
+    return Path.home() / ".roundtable" / ".pids" / f"{code}.json"
+
+
+def _save_pids(code: str, server_pid: int, arthur_pid: int, host: str, port: int) -> None:
+    import json as _j
+    p = _pids_path(code)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(_j.dumps({"server": server_pid, "arthur": arthur_pid, "host": host, "port": port}),
+                 encoding="utf-8")
+
+
+def _load_pids(code: str) -> dict | None:
+    import json as _j
+    p = _pids_path(code)
+    if not p.exists():
+        return None
+    try:
+        return _j.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _server_alive(host: str, port: int) -> bool:
+    """Return True if something is listening on host:port."""
+    import socket
+    try:
+        s = socket.create_connection((host, port), timeout=2)
+        s.close()
+        return True
+    except (ConnectionRefusedError, OSError, TimeoutError):
+        return False
+
+
 def _find_knight_yaml() -> str | None:
     """Auto-search for knight.yaml: local → global fallback"""
     for candidate in [Path("knight.yaml"), Path("config/knight_template.yaml"), _global_knight_path()]:
@@ -696,6 +730,9 @@ def cmd_king(args) -> int:
     threading.Thread(target=_drain, args=(arthur_proc, _arthur_log), daemon=True).start()
     time.sleep(0.5)
 
+    # Save PIDs so King can find the running session on resume
+    _save_pids(invite_code, server_proc.pid, arthur_proc.pid, host, port)
+
     # 3) King TUI (runs directly on the main thread)
     from client.tui.app import RoundTableApp
 
@@ -713,12 +750,23 @@ def cmd_king(args) -> int:
         join_payload=join_payload,
     )
 
+    _room_file_king = Path.home() / ".roundtable" / ".room"
+
     try:
         app.run()
     finally:
-        _kill(arthur_proc, server_proc)
-        (Path.home() / ".roundtable" / ".room").unlink(missing_ok=True)
-        print(f"\n  Room '{args.name}' closed. (Code was: {invite_code})")
+        _room_file_king.unlink(missing_ok=True)
+        _local_check = "localhost" if host == "0.0.0.0" else host
+        if _server_alive(_local_check, port):
+            # Server still running — session continues without King TUI
+            print(f"\n  TUI closed. Server and Arthur are still running.")
+            print(f"  Resume  : {_c(f'rdt resume {invite_code}', _GREEN)}")
+            print(f"  Dissolve: reconnect and type {_c('/dissolve', _YELLOW)}")
+        else:
+            # Server stopped (dissolved) — clean up
+            _kill(arthur_proc, server_proc)
+            _pids_path(invite_code).unlink(missing_ok=True)
+            print(f"\n  Room '{args.name}' closed.")
 
     return 0
 
@@ -1406,50 +1454,67 @@ def cmd_resume(args) -> int:
         print(f"  Repo : {room['github_repo']}")
     print()
 
-    lan_ip = _local_ip()
-    host   = _prompt_input("Host",  lan_ip)
-    port   = 8000
-    if ":" in host:
-        host, _, p = host.rpartition(":")
-        port = int(p) if p.isdigit() else 8000
-    else:
-        p = _prompt_input("Port",  "8000")
-        port = int(p) if p.isdigit() else 8000
-    output = _prompt_input("Output path", "./output")
+    king_name = room.get("king_name") or "King"
+    invite_code = code
 
-    github_token = ""
-    if room.get("github_repo"):
-        github_token = _resolve_github_token(room["github_repo"])
+    from client.tui.app import RoundTableApp
 
-    print()
+    # Check if server is already running from a previous King TUI session
+    pids = _load_pids(code)
+    server_proc = arthur_proc = None
 
-    try:
-        server_proc, arthur_proc, invite_code = _start_server_and_arthur(
-            name=room["name"], host=host, port=port, output=output,
-            repo=room.get("github_repo"), github_token=github_token,
-            briefing_interval=300, resume_code=code,
-        )
-    except RuntimeError as e:
-        print(f"  Error: {e}", file=sys.stderr)
-        return 1
+    if pids:
+        saved_host = pids.get("host", "localhost")
+        saved_port = pids.get("port", 8000)
+        _local = "localhost" if saved_host == "0.0.0.0" else saved_host
+        if _server_alive(_local, saved_port):
+            print(_c(f"  Server is still running — reconnecting TUI only.", _GREEN))
+            print()
+            host, port = _local, saved_port
+        else:
+            # PID file stale — clear it and fall through to fresh start
+            _pids_path(code).unlink(missing_ok=True)
+            pids = None
 
+    if not pids:
+        # Fresh start: ask for host/port, launch server + Arthur
+        lan_ip = _local_ip()
+        host   = _prompt_input("Host",  lan_ip)
+        port   = 8000
+        if ":" in host:
+            host, _, p = host.rpartition(":")
+            port = int(p) if p.isdigit() else 8000
+        else:
+            p = _prompt_input("Port",  "8000")
+            port = int(p) if p.isdigit() else 8000
+        output = _prompt_input("Output path", "./output")
+
+        github_token = ""
+        if room.get("github_repo"):
+            github_token = _resolve_github_token(room["github_repo"])
+        print()
+
+        try:
+            server_proc, arthur_proc, invite_code = _start_server_and_arthur(
+                name=room["name"], host=host, port=port, output=output,
+                repo=room.get("github_repo"), github_token=github_token,
+                briefing_interval=300, resume_code=code,
+            )
+        except RuntimeError as e:
+            print(f"  Error: {e}", file=sys.stderr)
+            return 1
+
+        _local = "localhost" if host == "0.0.0.0" else host
+        _log_dir = Path("round-table-work") / invite_code
+        _log_dir.mkdir(parents=True, exist_ok=True)
+        threading.Thread(target=_drain, args=(server_proc, str(_log_dir / "rdt-server.log")), daemon=True).start()
+        time.sleep(0.5)
+        _save_pids(invite_code, server_proc.pid, arthur_proc.pid, host, port)
+
+    server_url = f"ws://{_local}:{port}"
     _room_file = Path.home() / ".roundtable" / ".room"
     _room_file.parent.mkdir(parents=True, exist_ok=True)
     _room_file.write_text(invite_code, encoding="utf-8")
-
-    _local = "localhost" if host == "0.0.0.0" else host
-    server_url = f"ws://{_local}:{port}"
-
-    # Drain logs
-    _log_dir = Path("round-table-work") / invite_code
-    _log_dir.mkdir(parents=True, exist_ok=True)
-    threading.Thread(target=_drain, args=(server_proc, str(_log_dir / "rdt-server.log")), daemon=True).start()
-
-    time.sleep(0.5)
-
-    king_name = room.get("king_name") or "King"
-
-    from client.tui.app import RoundTableApp
 
     join_payload = {
         "type": "join",
@@ -1468,9 +1533,15 @@ def cmd_resume(args) -> int:
     try:
         app.run()
     finally:
-        _kill(arthur_proc, server_proc)
         _room_file.unlink(missing_ok=True)
-        print(f"\n  Room '{room['name']}' closed. Resume again with: {_c(f'rdt resume {invite_code}', _YELLOW)}")
+        if _server_alive(_local, port):
+            print(f"\n  TUI closed. Server still running.")
+            print(f"  Resume  : {_c(f'rdt resume {invite_code}', _GREEN)}")
+        else:
+            if server_proc or arthur_proc:
+                _kill(arthur_proc, server_proc)
+            _pids_path(invite_code).unlink(missing_ok=True)
+            print(f"\n  Room '{room['name']}' closed.")
 
     return 0
 

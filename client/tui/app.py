@@ -340,6 +340,9 @@ class RoundTableApp:
             _p(f"  Sponsor: {_B}{sponsor}{_R}")
             _p(f"  {_YEL}[A]llow / [D]eny{_R}\n")
 
+        elif t == "king_disconnected":
+            _sys(msg.get("content", "King has disconnected. Session paused."))
+
         elif t == "join_pending":
             _sys(msg.get("content", "The King is appointing knights. Please wait..."))
 

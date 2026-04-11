@@ -437,6 +437,16 @@ async def _websocket_handler(ws: WebSocket, invite_code: str):
         await _broadcast_participants(room_id)
         print(f"[-] {label} left room {room_id}", flush=True)
 
+        # If King disconnects without dissolving, pause session and notify everyone
+        if role == "king":
+            await manager.broadcast(room_id, {
+                "type": "king_disconnected",
+                "content": (
+                    f"King has disconnected. Session is paused.\n"
+                    f"King: run `rdt resume {invite_code}` to reconnect."
+                ),
+            })
+
 
 # ---------------------------------------------------------------------------
 # Message handler
