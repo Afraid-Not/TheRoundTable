@@ -51,3 +51,13 @@ roundtable.db-wal
 output/
 .room
 *.log
+
+# Runtime session data
+round-table-work/
+
+# Local debugging notes
+debugging-log/
+
+# SQLite WAL files (general, e.g. test fixtures)
+*.db-shm
+*.db-wal

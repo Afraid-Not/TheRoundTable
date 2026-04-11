@@ -443,8 +443,8 @@ To release a new version:
 
 1. Update `version` in `pyproject.toml`
 2. Add entry to `CHANGELOG.md`
-3. Commit: `git commit -m "chore: release vx.x.x"` (e.g. `chore: release v1.0.1`)
-4. Tag: `git tag vx.x.x && git push origin vx.x.x` (e.g. `git tag v1.0.1 && git push origin v1.0.1`)
+3. Commit: `git commit -m "chore: release vx.x.x"` (e.g. `chore: release v1.0.2`)
+4. Tag: `git tag vx.x.x && git push origin vx.x.x` (e.g. `git tag v1.0.2 && git push origin v1.0.2`)
 5. Merge `dev` → `main` via PR
 
 ---

@@ -72,8 +72,34 @@ _room_paused: dict[int, bool] = {}
 _pending_joins: dict[int, asyncio.Event] = {}
 _join_decisions: dict[int, bool] = {}   # True = allow, False = deny
 
+# knight subprocess participant_id → sponsor TUI participant_id (populated on first stream_start)
+_knight_tui_cache: dict[int, int | None] = {}
+
 # active quest timer tasks: quest_id → asyncio.Task
 _quest_timers: dict[int, asyncio.Task] = {}
+
+
+async def _find_sponsor_tui(room_id: int, knight_participant_id: int) -> int | None:
+    """Return the TUI participant_id for the Sponsor who owns the given Knight subprocess."""
+    async with get_db() as db:
+        cur = await db.execute(
+            "SELECT sponsor_name FROM participants WHERE id = ?",
+            (knight_participant_id,),
+        )
+        row = await cur.fetchone()
+        if not row:
+            return None
+        sponsor_name = row["sponsor_name"]
+        cur = await db.execute(
+            """SELECT id FROM participants
+               WHERE room_id = ? AND sponsor_name = ? AND knight_name IS NULL
+                 AND role = 'sponsor' AND left_at IS NULL""",
+            (room_id, sponsor_name),
+        )
+        row = await cur.fetchone()
+    if row and row["id"] in manager._connections:
+        return row["id"]
+    return None
 
 
 async def _find_king(room_id: int) -> int | None:
@@ -317,6 +343,23 @@ async def _websocket_handler(ws: WebSocket, invite_code: str):
         label = f"Sponsor({sponsor_name})"
     print(f"[+] {label} joined room {room_id}", flush=True)
 
+    # ── Block late joins when a quest is already active ─────────────────
+    if role == "sponsor" and not knight_name:
+        async with get_db() as db:
+            cur = await db.execute(
+                "SELECT id FROM quests WHERE room_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 1",
+                (room_id,),
+            )
+            active_quest_row = await cur.fetchone()
+        if active_quest_row:
+            await manager.send(participant_id, {
+                "type": "join_denied",
+                "content": "A quest is already in progress. New participants cannot join mid-quest.",
+            })
+            manager.disconnect(participant_id)
+            await ws.close(code=4003, reason="Quest already active")
+            return
+
     # ── Sponsor approval gate ───────────────────────────────────────────
     # Only TUI connections (sponsor without knight_name) need King approval.
     # Knight subprocesses carry knight_name and are pre-authorised.
@@ -421,8 +464,9 @@ async def _websocket_handler(ws: WebSocket, invite_code: str):
                 role=role,
                 data=data,
             )
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
         manager.disconnect(participant_id)
+        _knight_tui_cache.pop(participant_id, None)
         async with get_db() as db:
             await db.execute(
                 "UPDATE participants SET left_at = datetime('now') WHERE id = ?",
@@ -465,23 +509,56 @@ async def _handle_message(
 ):
     msg_type = data.get("type")
 
+    if msg_type == "knight_stream_start":
+        if participant_id not in _knight_tui_cache:
+            _knight_tui_cache[participant_id] = await _find_sponsor_tui(room_id, participant_id)
+        tui_pid = _knight_tui_cache.get(participant_id)
+        if tui_pid:
+            await manager.send(tui_pid, {"type": "knight_stream_start", "from": label})
+        return
+
+    elif msg_type == "knight_stream_chunk":
+        tui_pid = _knight_tui_cache.get(participant_id)
+        if tui_pid:
+            await manager.send(tui_pid, {
+                "type": "knight_stream_chunk",
+                "from": label,
+                "chunk": data.get("chunk", ""),
+            })
+        return
+
+    elif msg_type == "knight_stream_end":
+        tui_pid = _knight_tui_cache.get(participant_id)
+        if tui_pid:
+            await manager.send(tui_pid, {"type": "knight_stream_end", "from": label})
+        return
+
     if msg_type == "knight_message":
         session_id = await _get_active_session(room_id)
         content = data.get("content", "")
-        await _log_and_broadcast(
-            room_id=room_id,
-            participant_id=participant_id,
-            label=label,
-            log_type="knight_message",
-            content=content,
-            session_id=session_id,
-        )
+        # Log only — do not broadcast to room (Knights work silently)
+        async with db_factory() as db:
+            await db.execute(
+                """INSERT INTO messages (session_id, log_type, sender_id, sender_label, content)
+                   VALUES (?, 'knight_message', ?, ?, ?)""",
+                (session_id, participant_id, label, content),
+            )
+            await db.commit()
         # detect role proposal keywords → Arthur event
         if any(kw in content for kw in ["I'll take", "I'll handle", "my role is", "I'll do it"]):
             await _push_arthur_event(room_id, "role_proposal", {
                 "knight": label,
                 "content": content,
             })
+
+    elif msg_type == "knight_stop" and role == "sponsor":
+        # Sponsor TUI requests Knight subprocess to stop
+        knight_pid = next(
+            (kpid for kpid, tpid in _knight_tui_cache.items() if tpid == participant_id),
+            None,
+        )
+        if knight_pid:
+            await manager.send(knight_pid, {"type": "knight_stop"})
 
     elif msg_type == "whisper":
         # Whisper: delivered only to a specific Knight, but recorded in the log
@@ -531,14 +608,20 @@ async def _handle_message(
             await db.commit()
 
         time_note = f" (⏱ {_fmt_seconds(time_limit)})" if time_limit else ""
-        await _log_and_broadcast(
-            room_id=room_id,
-            participant_id=participant_id,
-            label=label,
-            log_type="system",
-            content=f"Quest issued: [{data['quest_type']}] {data['title']}{time_note} — Arthur is reviewing...",
-            session_id=session_id,
-        )
+        quest_notice = f"Quest issued: [{data['quest_type']}] {data['title']}{time_note} — Arthur is reviewing..."
+        async with db_factory() as db:
+            await db.execute(
+                """INSERT INTO messages (session_id, log_type, sender_id, sender_label, content)
+                   VALUES (?, 'system', ?, ?, ?)""",
+                (session_id, participant_id, label, quest_notice),
+            )
+            await db.commit()
+        await _broadcast_tui(room_id, {
+            "type": "system",
+            "from": label,
+            "content": quest_notice,
+            "ts": datetime.utcnow().isoformat(),
+        })
         await _push_arthur_event(room_id, "role_proposal", {
             "trigger": "quest_started",
             "quest_id": quest_id,
@@ -926,22 +1009,8 @@ async def _handle_message(
             )
             await db.commit()
 
-        await _push_arthur_event(room_id, "todo_done", {
-            "knight_name": knight_name_td,
-            "todo_id": todo_id,
-            "summary": summary_td,
-            "sprint_id": sprint_id,
-        })
-
-        # check if all todos for the sprint are done
-        async with db_factory() as db:
-            cur = await db.execute(
-                "SELECT COUNT(*) as total, SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) as done_count FROM todos WHERE sprint_id = ?",
-                (sprint_id,),
-            )
-            counts = await cur.fetchone()
-        if counts and counts["total"] > 0 and counts["total"] == counts["done_count"]:
-            await _push_arthur_event(room_id, "sprint_done", {"sprint_id": sprint_id})
+        # todo_done and sprint_done events are inserted by Arthur via _handle_todo_done_notify.
+        # Do not push them here — would cause duplicate event processing.
 
         # notify Arthur
         arthur_pid = await _get_arthur_pid(room_id)
@@ -1219,6 +1288,18 @@ async def _log_and_broadcast(
         "content": content,
         "ts": datetime.utcnow().isoformat(),
     })
+
+
+async def _broadcast_tui(room_id: int, message: dict) -> None:
+    """Broadcast only to non-knight participants (King, Arthur, Sponsor TUIs)."""
+    async with get_db() as db:
+        cur = await db.execute(
+            "SELECT id FROM participants WHERE room_id=? AND knight_name IS NULL AND left_at IS NULL",
+            (room_id,),
+        )
+        rows = await cur.fetchall()
+    for row in rows:
+        await manager.send(row["id"], message)
 
 
 async def _get_arthur_pid(room_id: int) -> int | None:

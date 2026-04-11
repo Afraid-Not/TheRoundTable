@@ -5,6 +5,22 @@ Format: [SemVer](https://semver.org) — `major.minor.patch`
 
 ---
 
+## [1.0.2] — 2026-04-11
+
+### Fixed
+
+- Server: abrupt WebSocket disconnect now caught as `(WebSocketDisconnect, RuntimeError)` — previously a `RuntimeError: WebSocket is not connected` bypassed the disconnect handler, leaving `participants.left_at` unset and the participant stuck as active
+
+### Added
+
+- Tests: comprehensive test suite — 85 tests across 7 files covering REST API, WebSocket whisper routing, King approval gate, resume flow, canvas append-only policy, section ownership, export, KnightAgent message handling, quest lifecycle, dissolve, human chat/DM routing, late join blocking, and room isolation
+
+### Changed
+
+- `.gitignore`: added `round-table-work/`, `debugging-log/`, `*.db-shm`, `*.db-wal`
+
+---
+
 ## [1.0.1] — 2026-04-11
 
 ### Fixed
