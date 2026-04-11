@@ -639,27 +639,31 @@ def cmd_king(args) -> int:
         " █████████████ ",
         "███████████████",
     ]
-    _box = [
-        f"╔══════════════════════════════════╗",
-        f"║  Room        : {args.name:<18}║",
-        f"║  Invite Code : {invite_code:<18}║",
-        f"║  Join        : rdt join {invite_code:<10}║",
-        f"║  Saved to    : ~/.roundtable/.room ║",
-        f"╚══════════════════════════════════╝",
+    _log_dir = Path("round-table-work") / invite_code
+    _log_dir.mkdir(parents=True, exist_ok=True)
+    _server_log = str(_log_dir / "rdt-server.log")
+    _arthur_log = str(_log_dir / "rdt-arthur.log")
+
+    _info = [
+        f"Room        : {args.name}",
+        f"Invite Code : {_c(invite_code, _GREEN)}",
+        f"Join        : {_c(f'rdt join {invite_code}', _GREEN)}",
+        f"Saved to    : {_c('~/.roundtable/.room', _YELLOW)}",
+        "",
+        f"Logs        : {_c(str(_log_dir), _YELLOW)}/",
     ]
-    _box_start = 3
+    _info_start = 3
     print()
     for i, _line in enumerate(_arthur_art):
-        bi = i - _box_start
-        if 0 <= bi < len(_box):
-            print(f"  {_line}  {_box[bi]}")
+        ii = i - _info_start
+        if 0 <= ii < len(_info):
+            print(f"  {_line}    {_info[ii]}")
         else:
             print(f"  {_line}")
     print()
 
     # Drain server logs to file (silent)
-    threading.Thread(target=_drain, args=(server_proc, "rdt-server.log"), daemon=True).start()
-    print(f"  Logs → rdt-server.log / rdt-arthur.log\n")
+    threading.Thread(target=_drain, args=(server_proc, _server_log), daemon=True).start()
 
     _local = "localhost" if host == "0.0.0.0" else host
     server_url = f"ws://{_local}:{port}"
@@ -676,7 +680,7 @@ def cmd_king(args) -> int:
         encoding="utf-8",
         bufsize=1,
     )
-    threading.Thread(target=_drain, args=(arthur_proc, "rdt-arthur.log"), daemon=True).start()
+    threading.Thread(target=_drain, args=(arthur_proc, _arthur_log), daemon=True).start()
     time.sleep(0.5)
 
     # 3) King TUI (runs directly on the main thread)
@@ -718,8 +722,9 @@ def _normalize_github_url(url: str) -> str:
     return url.lower()
 
 
-def _check_or_clone_repo(github_repo: str) -> str | None:
-    """Check if CWD is synced with github_repo; offer to clone if not. Returns local path or None."""
+def _check_or_clone_repo(github_repo: str, auto: bool = False) -> str | None:
+    """Check if CWD is synced with github_repo; offer to clone if not. Returns local path or None.
+    auto=True: no interactive prompts — pull/clone automatically."""
     import os
     cwd = os.getcwd()
     normalized_repo = _normalize_github_url(github_repo)
@@ -749,16 +754,16 @@ def _check_or_clone_repo(github_repo: str) -> str | None:
                 print("  (behind remote — needs pull)")
             if has_changes:
                 print("  (has local changes)")
-            ans = input("  Pull to sync? (Y/N): ").strip().upper()
-            if ans == "Y":
+            do_pull = auto or input("  Pull to sync? (Y/N): ").strip().upper() == "Y"
+            if do_pull:
                 subprocess.run(["git", "pull"], cwd=repo_root)
             return repo_root
 
     # Not synced — offer to clone
     print(f"\n  Connected repo: {github_repo}")
     print(f"  Current dir:    {cwd}")
-    ans = input("  Clone repo here? (Y/N): ").strip().upper()
-    if ans == "Y":
+    do_clone = auto or input("  Clone repo here? (Y/N): ").strip().upper() == "Y"
+    if do_clone:
         r = subprocess.run(["git", "clone", github_repo, "."],
                            capture_output=True, text=True, cwd=cwd)
         if r.returncode == 0:
@@ -791,8 +796,8 @@ def cmd_join(args) -> int:
     if not server.startswith("ws://") and not server.startswith("wss://"):
         server = f"ws://{server}"
 
-    # Fetch room info (including github_repo) before starting TUI
-    local_repo_path: str | None = None
+    # Fetch room info (github_repo URL only) — no repo sync yet
+    github_repo: str = ""
     try:
         import urllib.request as _urlreq, json as _json
         http_base = server.replace("ws://", "http://").replace("wss://", "https://")
@@ -801,8 +806,6 @@ def cmd_join(args) -> int:
         github_repo = room_data.get("github_repo") or ""
         if github_repo:
             print(f"\n  Room has GitHub repo connected: {github_repo}")
-            local_repo_path = _check_or_clone_repo(github_repo)
-            print()
     except Exception:
         pass
 
@@ -823,6 +826,11 @@ def cmd_join(args) -> int:
     knight_proc_holder: list[subprocess.Popen | None] = [None]
 
     def start_knight(final_name: str, final_role: str, final_personality: str) -> None:
+        # Repo sync happens here — after King approval
+        local_repo_path: str | None = None
+        if github_repo:
+            local_repo_path = _check_or_clone_repo(github_repo, auto=True)
+
         cmd = [
             sys.executable, "-m", "client.knight",
             "--server", server,

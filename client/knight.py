@@ -327,7 +327,7 @@ Output the statement only. No name prefix."""
                 "Read files with: gh api repos/OWNER/REPO/contents/PATH --jq '.content' | base64 -d"
             )
 
-        return f"""You are "{self.config.name}".
+        base = f"""You are "{self.config.name}".
 Role: {self.config.role}
 Personality: {self.config.personality}{assigned}{interface_block}{repo_block}
 
@@ -342,6 +342,18 @@ Rules:
 - Naturally incorporate any Whisper directives from your Sponsor
 - When writing code or content, strictly follow the Shared Interface Agreement above
 - Use the GitHub repository above to read existing code before writing new code"""
+
+        parts = [base]
+
+        knights_md = Path.home() / ".roundtable" / "KNIGHTS.md"
+        if knights_md.exists():
+            parts.append("\n\n--- KNIGHTS.md (global) ---\n" + knights_md.read_text(encoding="utf-8").strip())
+
+        table_md = Path("round-table-work") / self.invite_code / "TABLE.md"
+        if table_md.exists():
+            parts.append("\n\n--- TABLE.md (session context) ---\n" + table_md.read_text(encoding="utf-8").strip())
+
+        return "\n".join(parts)
 
 
 # ---------------------------------------------------------------------------

@@ -651,7 +651,7 @@ Briefly summarize the current progress:
             return ""
 
     def _system_prompt(self) -> str:
-        return """You are Arthur, the supervisory AI for an "Agents of the Round Table" collaborative session.
+        base = """You are Arthur, the supervisory AI for an "Agents of the Round Table" collaborative session.
 You are powered by the King's Claude Code Plan.
 
 Roles:
@@ -666,6 +666,18 @@ Principles:
 - Communicate concisely and clearly
 - Convey only what is essential for token efficiency
 - Respect the Knights' autonomy while providing direction"""
+
+        parts = [base]
+
+        arthur_md = Path.home() / ".roundtable" / "ARTHUR.md"
+        if arthur_md.exists():
+            parts.append("\n\n--- ARTHUR.md (global) ---\n" + arthur_md.read_text(encoding="utf-8").strip())
+
+        table_md = Path("round-table-work") / self.invite_code / "TABLE.md"
+        if table_md.exists():
+            parts.append("\n\n--- TABLE.md (session context) ---\n" + table_md.read_text(encoding="utf-8").strip())
+
+        return "\n".join(parts)
 
     # ------------------------------------------------------------------
     # WebSocket message sending
@@ -755,9 +767,11 @@ Principles:
 
         content = await self._call_claude(prompt, focus="TABLE.md generation")
         if content:
-            Path("TABLE.md").write_text(content, encoding="utf-8")
+            table_path = Path("round-table-work") / self.invite_code / "TABLE.md"
+            table_path.parent.mkdir(parents=True, exist_ok=True)
+            table_path.write_text(content, encoding="utf-8")
             await self._send_decision(
-                "[/init complete] TABLE.md 생성 완료.\n"
+                f"[/init complete] TABLE.md 생성 완료 → {table_path}\n"
                 "Sponsors를 초대하면 Knights가 이 컨텍스트를 참조합니다."
             )
         else:

@@ -26,11 +26,53 @@ from typing import Callable
 
 import websockets
 from prompt_toolkit import PromptSession, print_formatted_text
+from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.formatted_text import ANSI, FormattedText
 from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.styles import Style
 
 _TOOLBAR_STYLE = Style.from_dict({"bottom-toolbar": "noreverse fg:ansidarkgray"})
+
+_KING_COMMANDS: dict[str, str] = {
+    "/init":       "setup session (TABLE.md) via Arthur Q&A",
+    "/quest":      "issue a quest — /quest [type] : description [30m|1h]",
+    "/quest-done": "mark active quest complete",
+    "/phase-done": "push current phase to GitHub",
+    "/dissolve":   "close the room and export",
+    "/briefing":   "request Arthur progress briefing",
+    "/human":      "switch to human input mode",
+    "/knight":     "switch to knight input mode",
+    "/code":       "print invite code",
+    "/help":       "show help",
+    "/quit":       "quit",
+}
+
+_SPONSOR_COMMANDS: dict[str, str] = {
+    "/human":    "switch to human input mode",
+    "/knight":   "switch to knight input mode",
+    "/briefing": "request Arthur progress briefing",
+    "/code":     "print invite code",
+    "/help":     "show help",
+    "/quit":     "quit",
+}
+
+
+class _SlashCompleter(Completer):
+    def __init__(self, commands: dict[str, str]) -> None:
+        self._commands = commands
+
+    def get_completions(self, document, complete_event):
+        text = document.text_before_cursor
+        if not text.startswith("/"):
+            return
+        for cmd, desc in self._commands.items():
+            if cmd.startswith(text):
+                yield Completion(
+                    cmd,
+                    start_position=-len(text),
+                    display=cmd,
+                    display_meta=desc,
+                )
 
 # ── ANSI ──────────────────────────────────────────────────────────────────────
 _R   = "\033[0m"
@@ -154,7 +196,12 @@ class RoundTableApp:
     # ── async main ────────────────────────────────────────────────────────────
 
     async def _main(self) -> None:
-        self._session = PromptSession(style=_TOOLBAR_STYLE)
+        cmds = _KING_COMMANDS if self.role == "king" else _SPONSOR_COMMANDS
+        self._session = PromptSession(
+            style=_TOOLBAR_STYLE,
+            completer=_SlashCompleter(cmds),
+            complete_while_typing=True,
+        )
 
         with patch_stdout():
             ws_task = asyncio.create_task(self._ws_loop())
