@@ -443,8 +443,8 @@ To release a new version:
 
 1. Update `version` in `pyproject.toml`
 2. Add entry to `CHANGELOG.md`
-3. Commit: `git commit -m "chore: release vx.x.x"`
-4. Tag: `git tag vx.x.x && git push origin vx.x.x`
+3. Commit: `git commit -m "chore: release vx.x.x"` (e.g. `chore: release v1.0.1`)
+4. Tag: `git tag vx.x.x && git push origin vx.x.x` (e.g. `git tag v1.0.1 && git push origin v1.0.1`)
 5. Merge `dev` → `main` via PR
 
 ---
@@ -503,3 +503,8 @@ feature/xxx  →  dev  →  (release)  →  main  [tag vx.x.x]
 - Server `--resume-code CODE` flag: finds existing room in SQLite, marks old `participants.left_at`, reuses invite code.
 - New REST endpoints: `GET /rooms/{code}/sprints`, `GET /rooms/{code}/todos`.
 - Quest issuance pushes both `role_proposal` AND `sprint_planning` arthur_events simultaneously.
+- Arthur uses `_ws_lock` (asyncio.Lock) + `_safe_send(payload)` helper for all WebSocket sends — never call `self._ws.send` directly to prevent concurrent-send errors.
+- Arthur `_request_approval` has a 300 s `asyncio.wait_for` timeout — auto-allows on expiry so the workflow is never permanently blocked.
+- `_quest_timers: dict[int, asyncio.Task]` in `server/main.py` tracks active timer tasks by quest_id; cancel via `_quest_timers.pop(quest_id).cancel()` when a quest completes early.
+- `_broadcast_participants` excludes participant IDs present in `_pending_joins` — pending sponsors are invisible to other clients until approved.
+- `asyncio.create_task` calls in Arthur's `_ws_recv_loop` store the task and attach a `done_callback` for error logging — no silent fire-and-forget.

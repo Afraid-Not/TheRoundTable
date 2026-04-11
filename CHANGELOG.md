@@ -5,6 +5,28 @@ Format: [SemVer](https://semver.org) — `major.minor.patch`
 
 ---
 
+## [1.0.1] — 2026-04-11
+
+### Fixed
+
+**Stability & Concurrency**
+
+- Arthur: `asyncio.gather` now uses `return_exceptions=True` — a single loop crash no longer terminates the entire agent
+- Arthur: `_request_approval` now times out after 300 s and auto-allows, preventing infinite hang when King is unresponsive
+- Arthur: added `_ws_lock` + `_safe_send` helper — all `self._ws.send` calls are serialized through an `asyncio.Lock`, preventing `RuntimeError: two concurrent sends`
+- Arthur: fire-and-forget `asyncio.create_task` calls in `_ws_recv_loop` now store the task reference and attach a `done_callback` that logs exceptions
+- Arthur: event handler errors now mark the event `done` instead of resetting to `pending`, preventing infinite retry loops
+- Arthur: `_ws_recv_loop` wraps `json.loads` in try/except — a malformed frame no longer crashes the receive loop
+- Server: quest timer task is now stored in `_quest_timers` and cancelled on `/quest-done`, preventing duplicate `session_closed` events
+- Server: `_broadcast_participants` skips sponsors whose join approval is still pending — unapproved sponsors no longer appear in the participant list
+- Server: `_push_arthur_event` logs a warning when dropped due to no active quest (previously silent)
+- Knight: `_generate_and_send` wraps `ws.send` calls in try/except — a disconnected socket no longer crashes the agent
+- Knight: `_fetch_interface_spec` checks `self._ws` before sending — prevents `AttributeError` on disconnect
+- TUI: `_ws_loop` wraps per-message `json.loads` in try/except — a malformed message no longer terminates the WebSocket loop
+- DB: migration loop now logs unexpected exceptions instead of silently swallowing all errors
+
+---
+
 ## [1.0.0] — 2026-04-11
 
 ### Added

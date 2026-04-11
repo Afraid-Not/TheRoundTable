@@ -54,6 +54,7 @@ class ArthurAgent:
         self._approval_event = asyncio.Event()
         self._approval_event.set()   # initialize to no-wait state
         self._approval_result: dict = {}
+        self._ws_lock: asyncio.Lock = asyncio.Lock()
         # GitHub integration
         self._github_repo: str = ""
         self._github_token: str = ""
@@ -108,11 +109,15 @@ class ArthurAgent:
             if self._github_repo:
                 await self._scan_orphan_branches()
 
-            await asyncio.gather(
+            results = await asyncio.gather(
                 self._event_poll_loop(),
                 self._briefing_loop(),
                 self._ws_recv_loop(),
+                return_exceptions=True,
             )
+            for r in results:
+                if isinstance(r, Exception):
+                    print(f"[Arthur] Loop exited with error: {r}", flush=True)
 
     # ------------------------------------------------------------------
     # Three loops: event polling / periodic briefing / WS receive (keep-alive)
@@ -121,7 +126,10 @@ class ArthurAgent:
     async def _ws_recv_loop(self):
         """WebSocket receive loop — handles pause/resume"""
         async for raw in self._ws:
-            msg = json.loads(raw)
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
             mtype = msg.get("type")
             if mtype == "pause":
                 self._paused = True
@@ -134,15 +142,20 @@ class ArthurAgent:
                 self._approval_event.set()
             elif mtype == "phase_push_request":
                 phase_number = msg.get("phase_number", 1)
-                asyncio.create_task(self._push_phase(phase_number))
+                t = asyncio.create_task(self._push_phase(phase_number))
+                t.add_done_callback(lambda f: f.exception() and print(f"[Arthur] phase_push error: {f.exception()}", flush=True) if not f.cancelled() and f.exception() else None)
             elif mtype == "github_finalize":
-                asyncio.create_task(self._finalize_github())
+                t = asyncio.create_task(self._finalize_github())
+                t.add_done_callback(lambda f: f.exception() and print(f"[Arthur] github_finalize error: {f.exception()}", flush=True) if not f.cancelled() and f.exception() else None)
             elif mtype == "init_request":
-                asyncio.create_task(self._handle_init_request())
+                t = asyncio.create_task(self._handle_init_request())
+                t.add_done_callback(lambda f: f.exception() and print(f"[Arthur] init_request error: {f.exception()}", flush=True) if not f.cancelled() and f.exception() else None)
             elif mtype == "init_answer":
-                asyncio.create_task(self._handle_init_answer(msg.get("content", "")))
+                t = asyncio.create_task(self._handle_init_answer(msg.get("content", "")))
+                t.add_done_callback(lambda f: f.exception() and print(f"[Arthur] init_answer error: {f.exception()}", flush=True) if not f.cancelled() and f.exception() else None)
             elif mtype == "todo_done_notify":
-                asyncio.create_task(self._handle_todo_done_notify(msg))
+                t = asyncio.create_task(self._handle_todo_done_notify(msg))
+                t.add_done_callback(lambda f: f.exception() and print(f"[Arthur] todo_done_notify error: {f.exception()}", flush=True) if not f.cancelled() and f.exception() else None)
 
     async def _event_poll_loop(self):
         while True:
@@ -211,10 +224,10 @@ class ArthurAgent:
                     await db.commit()
 
             except Exception as e:
-                print(f"[Arthur] Error handling {event_type}: {e}", flush=True)
+                print(f"[Arthur] Error handling {event_type} (id={event_id}): {e}", flush=True)
                 async with get_db() as db:
                     await db.execute(
-                        "UPDATE arthur_events SET status = 'pending' WHERE id = ?",
+                        "UPDATE arthur_events SET status = 'done', processed_at = datetime('now') WHERE id = ?",
                         (event_id,),
                     )
                     await db.commit()
@@ -325,12 +338,12 @@ Output only the assignment lines."""
 
         # Notify each knight via WS — server will relay role_assigned
         for name, a in assignments.items():
-            await self._ws.send(json.dumps({
+            await self._safe_send({
                 "type": "role_assign",
                 "knight_name": name,
                 "role": a["role"],
                 "personality": a["personality"],
-            }))
+            })
 
         # Save yaml files for resume support
         knights_dir = Path("round-table-work") / self.invite_code / "knights"
@@ -481,20 +494,20 @@ Rules:
 
         # Approved: register Canvas placeholders + announce
         for a in assignments:
-            await self._ws.send(json.dumps({
+            await self._safe_send({
                 "type": "canvas_write",
                 "section": a["section"],
                 "content": f"[{a['owner']}] {a['desc']}\n(pending)",
-            }))
+            })
 
         # Draft interface spec and write to Interface section
         interface_spec = await self._draft_interface_spec(quest_type, title, assignments)
         if interface_spec:
-            await self._ws.send(json.dumps({
+            await self._safe_send({
                 "type": "canvas_write",
                 "section": "Interface",
                 "content": interface_spec,
-            }))
+            })
             interface_note = "\n\nShared interface spec written to [Interface] Canvas section — read it before starting work."
         else:
             interface_note = ""
@@ -712,12 +725,12 @@ Do not output anything else."""
         ]
 
         # Broadcast sprint_start
-        await self._ws.send(json.dumps({
+        await self._safe_send({
             "type": "sprint_start",
             "sprint_id": sprint_id,
             "number": sprint_number,
             "todos": todos_with_ids,
-        }))
+        })
 
         # Human-readable announcement
         todo_lines = "\n".join(
@@ -790,12 +803,12 @@ Do not output anything else."""
                         (next_todo["id"],),
                     )
                     await db.commit()
-                await self._ws.send(json.dumps({
+                await self._safe_send({
                     "type": "todo_assign",
                     "knight_name": knight_name,
                     "todo_id": next_todo["id"],
                     "task": next_todo["task"],
-                }))
+                })
                 await self._send_decision(
                     f"[Todo Assign] {knight_name} finished early. New task assigned:\n"
                     f"  [{next_todo['id']}] {next_todo['task']}"
@@ -861,12 +874,12 @@ Output only the retrospective text."""
             await db.commit()
 
         # Broadcast retro
-        await self._ws.send(json.dumps({
+        await self._safe_send({
             "type": "sprint_retro",
             "sprint_id": sprint_id,
             "number": sprint_number,
             "summary": retro_summary or f"Sprint {sprint_number} complete.",
-        }))
+        })
         await self._send_decision(
             f"[Sprint {sprint_number} Retro] {retro_summary or 'Sprint complete.'}"
         )
@@ -1044,11 +1057,11 @@ Output only the retrospective text."""
         if ok:
             # Save state snapshot alongside code so Knights can resume from any machine
             await self._push_state_snapshot(sprint_number, clone_dir, auth_remote, branch, loop)
-            await self._ws.send(json.dumps({
+            await self._safe_send({
                 "type": "git_committed",
                 "sprint": sprint_number,
                 "commit_hash": commit_hash,
-            }))
+            })
             await self._send_decision(
                 f"[Git] Sprint {sprint_number} pushed to '{branch}' — commit {commit_hash}."
             )
@@ -1393,41 +1406,55 @@ Principles:
     # WebSocket message sending
     # ------------------------------------------------------------------
 
+    async def _safe_send(self, payload: dict):
+        """Thread-safe WebSocket send — prevents concurrent send errors."""
+        if not self._ws:
+            return
+        async with self._ws_lock:
+            try:
+                await self._ws.send(json.dumps(payload))
+            except Exception as e:
+                print(f"[Arthur] Send error: {e}", flush=True)
+
     async def _request_approval(self, content: str, context: str = "") -> dict:
         """Request approval from King. Returns response {decision, suggestion}."""
         self._approval_event.clear()
         self._approval_result = {}
-        await self._ws.send(json.dumps({
+        await self._safe_send({
             "type": "approval_request",
             "content": content,
             "context": context,
-        }))
+        })
         print(f"[Arthur] Approval requested. Waiting for King...", flush=True)
-        await self._approval_event.wait()
+        try:
+            await asyncio.wait_for(self._approval_event.wait(), timeout=300)
+        except asyncio.TimeoutError:
+            print(f"[Arthur] Approval timeout — auto-allowing.", flush=True)
+            self._approval_result = {"decision": "allow", "suggestion": ""}
         print(f"[Arthur] Approval result: {self._approval_result}", flush=True)
         return self._approval_result
 
     async def _send_decision(self, content: str):
         if content and self._ws:
-            await self._ws.send(json.dumps({
+            await self._safe_send({
                 "type": "arthur_decision",
                 "content": content,
-            }))
+            })
 
     async def _send_briefing(self, content: str):
         if content and self._ws:
-            await self._ws.send(json.dumps({
+            await self._safe_send({
                 "type": "arthur_briefing",
                 "content": content,
-            }))
+            })
 
     async def _send_summary(self, session_id: int | None, content: str):
         if content and self._ws:
-            await self._ws.send(json.dumps({
+            await self._safe_send({
                 "type": "arthur_summary",
                 "session_id": session_id,
                 "content": content,
-            }))
+            })
 
     # ------------------------------------------------------------------
     # /init — TABLE.md generation via King Q&A
@@ -1634,11 +1661,11 @@ Principles:
             f"Knights: git pull origin {branch}"
         )
         # Broadcast pull notification via server
-        await self._ws.send(json.dumps({
+        await self._safe_send({
             "type": "github_pull_notify",
             "branch": branch,
             "phase": phase_number,
-        }))
+        })
 
     async def _finalize_github(self):
         """Final push + PR creation + King selects target branch + merge + cleanup."""

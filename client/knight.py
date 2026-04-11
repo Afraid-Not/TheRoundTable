@@ -297,6 +297,9 @@ class KnightAgent:
             return
         self._interface_fetched = True
         self._canvas_event = asyncio.Event()
+        if not self._ws:
+            self._canvas_event = None
+            return
         await self._ws.send(json.dumps({"type": "canvas_history_request"}))
         try:
             await asyncio.wait_for(self._canvas_event.wait(), timeout=8.0)
@@ -315,18 +318,22 @@ class KnightAgent:
         response = await self._call_claude(context)
         if response and response.strip():
             self._history.append({"role": self.config.name, "content": response})
-            await self._ws.send(json.dumps({
-                "type": "knight_message",
-                "content": response,
-            }))
-            # Canvas write: only when Arthur has assigned files
-            if self._assigned_sections:
-                for section in self._assigned_sections:
-                    await self._ws.send(json.dumps({
-                        "type": "canvas_write",
-                        "section": section,
-                        "content": response,
-                    }))
+            try:
+                await self._ws.send(json.dumps({
+                    "type": "knight_message",
+                    "content": response,
+                }))
+                # Canvas write: only when Arthur has assigned files
+                if self._assigned_sections:
+                    for section in self._assigned_sections:
+                        await self._ws.send(json.dumps({
+                            "type": "canvas_write",
+                            "section": section,
+                            "content": response,
+                        }))
+            except Exception as e:
+                print(f"[{self.config.name}] Send failed: {e}", flush=True)
+                return
             print(f"[{self.config.name}] → {response[:80]}...", flush=True)
 
     def _build_context(self) -> str:

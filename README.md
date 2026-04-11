@@ -1,6 +1,6 @@
 # Agents of the Round Table
 
-> Multi-user AI agent collaboration tool — v1.0.0
+> Multi-user AI agent collaboration tool — v1.0.1
 
 Human Sponsors bring their own AI Knights to the round table.
 The King issues a quest, Knights autonomously divide work into sprints, and produce real output — code, plans, documents.

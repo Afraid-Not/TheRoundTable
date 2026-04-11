@@ -58,8 +58,10 @@ async def init_db():
             try:
                 await db.execute(stmt)
                 await db.commit()
-            except Exception:
-                pass  # already exists or not applicable
+            except Exception as e:
+                msg = str(e).lower()
+                if not any(k in msg for k in ("already exists", "duplicate column", "no such table")):
+                    print(f"[DB] Migration warning: {e}", flush=True)
 
         # Recreate arthur_events with expanded event types (if old table exists)
         try:

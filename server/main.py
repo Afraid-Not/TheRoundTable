@@ -72,6 +72,9 @@ _room_paused: dict[int, bool] = {}
 _pending_joins: dict[int, asyncio.Event] = {}
 _join_decisions: dict[int, bool] = {}   # True = allow, False = deny
 
+# active quest timer tasks: quest_id → asyncio.Task
+_quest_timers: dict[int, asyncio.Task] = {}
+
 
 async def _find_king(room_id: int) -> int | None:
     async with get_db() as db:
@@ -551,7 +554,8 @@ async def _handle_message(
         })
 
         if time_limit:
-            asyncio.create_task(_quest_timer(room_id, quest_id, time_limit))
+            task = asyncio.create_task(_quest_timer(room_id, quest_id, time_limit))
+            _quest_timers[quest_id] = task
 
     elif msg_type == "arthur_decision" and role == "arthur":
         session_id = await _get_active_session(room_id)
@@ -742,6 +746,9 @@ async def _handle_message(
             quest = await cur.fetchone()
         if not quest:
             return
+        # Cancel any running timer for this quest
+        if quest["id"] in _quest_timers:
+            _quest_timers.pop(quest["id"]).cancel()
         session_id = await _get_active_session(room_id)
         await _push_arthur_event(room_id, "session_closed", {
             "reason": "king_done",
@@ -1095,7 +1102,7 @@ async def _broadcast_participants(room_id: int):
     """Broadcast the current participant list to all connections in a room."""
     async with get_db() as db:
         cur = await db.execute(
-            """SELECT role, sponsor_name, knight_name, knight_role
+            """SELECT id, role, sponsor_name, knight_name, knight_role
                FROM participants
                WHERE room_id = ? AND left_at IS NULL AND role != 'arthur'
                ORDER BY joined_at""",
@@ -1106,6 +1113,9 @@ async def _broadcast_participants(room_id: int):
     king = None
     sponsors: dict[str, dict] = {}
     for r in rows:
+        # Skip sponsors whose approval is still pending
+        if r["id"] in _pending_joins:
+            continue
         if r["role"] == "king":
             king = {"role": "king", "display": "King", "dm_target": "King"}
         elif r["role"] == "sponsor":
@@ -1133,6 +1143,7 @@ async def _quest_timer(room_id: int, quest_id: int, seconds: int):
     async with get_db() as db:
         cur = await db.execute("SELECT status FROM quests WHERE id = ?", (quest_id,))
         row = await cur.fetchone()
+    _quest_timers.pop(quest_id, None)
     if not row or row["status"] != "active":
         return  # already finished
 
@@ -1235,6 +1246,7 @@ async def _push_arthur_event(room_id: int, event_type: str, payload: dict):
         )
         quest = await cur.fetchone()
         if not quest:
+            print(f"[Arthur Event] Dropped '{event_type}' — no active quest in room {room_id}", flush=True)
             return
         await db.execute(
             "INSERT INTO arthur_events (quest_id, event_type, payload) VALUES (?, ?, ?)",

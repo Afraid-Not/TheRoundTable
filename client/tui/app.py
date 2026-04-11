@@ -277,7 +277,10 @@ class RoundTableApp:
                 _help(self.role)
 
                 async for raw in ws:
-                    msg = json.loads(raw)
+                    try:
+                        msg = json.loads(raw)
+                    except Exception:
+                        continue
                     await self._dispatch(msg)
 
         except websockets.ConnectionClosed:
