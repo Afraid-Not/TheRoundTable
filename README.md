@@ -35,15 +35,14 @@ Sponsors guide their Knights privately via Whisper. Arthur supervises everything
 ```
 1. King starts a room → invite code is generated
 2. Sponsors join with their knight.yaml
-3. King issues a quest + picks a type (coding / planning / research / writing)
-4. Arthur designs the Canvas structure and approves role assignments
-5. Knights form mini-teams and start working in parallel
-   ├── Chat Session: Knights discuss and debate
-   └── Work Session: each Knight works independently
-6. Sponsors whisper private instructions to their Knight at any time
-7. Arthur intervenes on key events and delivers periodic progress briefings
-8. Output accumulates in the shared Canvas
-9. King dissolves the room (or runs /quest-done) → full log + Canvas exported
+3. King runs /init → Arthur asks 4 questions → TABLE.md is generated as session context
+4. King issues a quest + picks a type (coding / planning / research / writing)
+5. Arthur designs the Canvas structure and approves role assignments
+6. Knights form mini-teams and start working in parallel
+7. Sponsors whisper private instructions to their Knight at any time
+8. Arthur intervenes on key events and delivers periodic progress briefings
+9. Output accumulates in the shared Canvas
+10. King dissolves the room (or runs /quest-done) → full log + Canvas exported
 ```
 
 ---
@@ -65,9 +64,36 @@ cd agents-of-the-round-table
 pip install -e .
 ```
 
+Once installed, `rdt` is available globally from any directory.
+
+On first run, a Knight profile is auto-generated at `~/.config/rdt/knight.yaml`.
+
 ---
 
 ## Usage
+
+### Knight profile (global config)
+
+Your Knight profile is stored at `~/.config/rdt/knight.yaml` and used automatically from any directory.
+
+```bash
+rdt knight init          # create or overwrite global profile interactively
+rdt knight init --force  # overwrite existing profile
+rdt knight show          # view current global profile
+```
+
+```yaml
+# ~/.config/rdt/knight.yaml
+name: "Merlin"
+role: "Backend Architect"
+personality: "Logical and concise. Always analyzes trade-offs."
+```
+
+**Auto-setup:** A random profile is generated automatically on the first `rdt` invocation. If no `knight.yaml` is found when joining, the profile wizard runs before connecting.
+
+**Resolution order:** `./knight.yaml` → `./config/knight_template.yaml` → `~/.config/rdt/knight.yaml`
+
+---
 
 ### King — start a room
 
@@ -90,7 +116,7 @@ On startup:
   Join : rdt join A3F8C21D --server 192.168.x.x:8000
 ```
 
-The invite code is also saved to `.room` in the working directory.
+Logs are written to `rdt-server.log` and `rdt-arthur.log` in the working directory.
 
 ### Sponsor — join a room
 
@@ -101,105 +127,98 @@ rdt join A3F8C21D --server 100.x.x.x:8000              # Tailscale
 rdt join A3F8C21D --server 192.168.x.x:8000 --knight path/to/knight.yaml
 ```
 
-`knight.yaml` is auto-detected from `./knight.yaml` or `./config/knight_template.yaml`.
-
-### Knight configuration
-
-```yaml
-# knight.yaml
-name: "Merlin"
-role: "Backend Architect"
-personality: "Logical and concise. Always analyzes trade-offs."
-```
+On join, you are prompted to confirm your Knight name before connecting.
 
 ---
 
-## TUI
+## Terminal Interface
 
-Default view shows only the **Round Table** chat. All other panels are hidden until toggled.
-
-```
-Arthur              ← Ctrl+A
-────────────────────
-Human Chat          ← Ctrl+H  (human-to-human, separate from AI chat)
-────────────────────
-Round Table         ← always visible
-────────────────────
-Canvas              ← Ctrl+K  (latest view) / Ctrl+D (full history diff)
-────────────────────
-Whisper History     ← Ctrl+W  (your sent whispers)
-────────────────────
-Participants        ← Ctrl+U  (live participant list)
-────────────────────
-[Approval Panel]    ← King only, appears when Arthur needs a decision
-────────────────────
-> _                 ← Ctrl+T to switch KNIGHT / HUMAN input mode
-```
-
-### Shortcuts
-
-| Shortcut | Action                             |
-| -------- | ---------------------------------- |
-| `Ctrl+A` | Toggle Arthur briefing panel       |
-| `Ctrl+K` | Toggle Canvas panel                |
-| `Ctrl+D` | Toggle Canvas diff / history view  |
-| `Ctrl+H` | Toggle Human Chat panel            |
-| `Ctrl+W` | Toggle Whisper History panel       |
-| `Ctrl+U` | Toggle Participants panel          |
-| `Ctrl+T` | Switch input mode (KNIGHT ↔ HUMAN) |
-| `Ctrl+B` | Request Arthur briefing            |
-| `Ctrl+E` | Copy invite code to clipboard      |
-| `Ctrl+P` | Paste from clipboard into input    |
-| `Ctrl+Q` | Quit                               |
-| `F1`     | Show help                          |
-
-### King commands
+The terminal interface uses ANSI-colored streaming output. Messages appear in a continuous stream — no panels, no full-screen layout.
 
 ```
-/quest coding : Build a REST API with CRUD for users and posts
-/quest planning : Q3 product strategy — expand to enterprise
-/quest research : Competitor analysis of top 5 AI coding tools
-/quest writing : Technical blog post on how we built this
-/phase-done                      ← push current phase to GitHub (if repo connected)
-/quest-done                      ← mark active quest complete + export
-/dissolve                        ← close the room + export all quests
+[10:32] ◆ Connected as GwangHo  (invite: A3F8C21D)
+[10:32] ◆ Participants: 👑 King | 🛡 Alice → Merlin (Backend)
+[10:33] Arthur  [Quest Brief] Build a REST API...
+[10:33] Merlin  I'll handle /src/api.py — Auth and CRUD endpoints.
+> _
 ```
 
-### Sponsor — input modes
+### Input modes
 
 **KNIGHT mode** (default) — communicate with your Knight:
 
 ```
-Merlin: focus on the authentication module   ← Whisper to Merlin
-Hello everyone, let's start with the API     ← public knight_message
+Merlin: focus on the auth module    ← Whisper to Merlin (private)
+Hello, let's start with the schema  ← public knight chat
 ```
 
-**HUMAN mode** (press `Ctrl+T` to switch) — talk to other humans:
+**HUMAN mode** (type `/human` to switch) — talk to other humans:
 
 ```
-@Alice: can you check Merlin's approach?     ← private DM to Sponsor Alice
-Looks like we're almost done                 ← group human chat
+@Alice: can you check Merlin's approach?   ← private DM to Sponsor Alice
+Looks like we're almost done               ← group human chat
+```
+
+Switch back with `/knight`.
+
+### King commands
+
+```
+/init                                   run Arthur Q&A setup → generates TABLE.md
+/quest coding : Build a REST API        issue a quest (coding / planning / research / writing)
+/quest planning : Q3 strategy 30m       with optional time limit
+/phase-done                             push current phase to GitHub (if repo connected)
+/quest-done                             mark active quest complete + export
+/dissolve                               close the room + export all quests
+/briefing                               request an Arthur progress briefing
+/human   /knight                        toggle input mode
+/code                                   print the invite code
+/help                                   show command reference
+/quit                                   exit
+```
+
+### Sponsor commands
+
+```
+/human   /knight   toggle input mode
+/code              print the invite code
+/help              show command reference
+/quit              exit
 ```
 
 ---
 
 ## Approval System
 
-When Arthur needs King input (role assignments, conflict resolution), it pauses all agents and surfaces an approval panel:
+When Arthur needs King input (role assignments, conflict resolution), all agents pause and an approval prompt appears:
 
 ```
-⚡ Approval Required — King's Decision
-────────────────────────────────────────
-Arthur proposes: assign Merlin → /src/api.py, Lancelot → /src/db.py
+[10:35] ◆ ⏸  Waiting for King's approval...
 
-  [ ✓ Allow ]  [ ✗ Deny ]  [ ◎ Suggest ]
+  ⚡ Approval requested:
+  Arthur proposes: assign Merlin → /src/api.py, Lancelot → /src/db.py
+
+  [A]llow / [D]eny / [S]uggest:
 ```
 
-- **Allow** — Arthur proceeds as proposed
-- **Deny** — Arthur discards the plan
-- **Suggest** — King types a modification; Arthur adjusts and re-applies
+- **a** — Arthur proceeds as proposed
+- **d** — Arthur discards the plan
+- **s** — King types a modification; Arthur adjusts and re-applies
 
 All agents resume automatically once the King decides.
+
+---
+
+## /init — Session Setup
+
+Before issuing a quest, run `/init` to give Arthur context about your session:
+
+```
+/init
+```
+
+Arthur asks 4 questions (project background, Knight count/roles, quest goal, constraints).
+Answers are saved to `TABLE.md` in the working directory and used by Arthur and Knights as shared session context throughout the room.
 
 ---
 
@@ -233,7 +252,7 @@ On room start, Arthur creates a `round-table-{invite_code}` branch and manages a
 
 ### Sponsor — auto-sync on join
 
-When joining a room that has a GitHub repo connected, you are prompted to clone or sync the repo before the TUI opens.
+When joining a room that has a GitHub repo connected, you are prompted to clone or sync the repo before connecting.
 
 ### Phase-based workflow
 
@@ -267,7 +286,7 @@ output/{invite_code}/
 | ---------- | --------------------------- |
 | Backend    | FastAPI + WebSocket         |
 | Database   | SQLite (WAL, aiosqlite)     |
-| TUI        | Textual                     |
+| Terminal   | prompt_toolkit + ANSI       |
 | AI runtime | Claude CLI subprocess       |
 | AI cost    | Each participant's own Plan |
 | Server AI  | None                        |

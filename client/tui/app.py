@@ -1,38 +1,69 @@
 """
-Agents of the Round Table — TUI
+Agents of the Round Table — Terminal Interface
 
-Layout (all toggleable except Round Table):
-┌─ Arthur ────────────────┐  Ctrl+A
-├─ Human Chat ────────────┤  Ctrl+H
-├─ Round Table ───────────┤  always visible
-├─ Canvas ────────────────┤  Ctrl+K / Ctrl+D for diff
-├─ Whisper History ───────┤  Ctrl+W
-├─ Participants ──────────┤  Ctrl+U
-├─ [Approval] ────────────┤  King only
-├─ > _  [KNIGHT|HUMAN] ───┤  Ctrl+T to toggle mode
-└─────────────────────────┘
+prompt_toolkit for input, ANSI for colored output.
+All messages stream naturally into stdout; no full-screen panels.
 
-Input modes:
-  KNIGHT (default) — knight_name: message (whisper) | plain text (knight_message)
-  HUMAN            — @name: message (DM) | plain text (group chat)
+Modes
+  KNIGHT (default): knight_name: msg → Whisper | plain text → chat
+  HUMAN:            @name: msg → DM   | plain text → group chat
+
+Commands
+  /quest [type] : description [30m|1h]   King only
+  /quest-done  /phase-done  /dissolve    King only
+  /human  /knight                        toggle input mode
+  /briefing                              request Arthur briefing
+  /code                                  print invite code
+  /help  /quit
 """
 
 import asyncio
 import json
+import re
+import shutil
+from datetime import datetime
 from typing import Callable
 
 import websockets
-from textual.app import App, ComposeResult
-from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
-from textual.screen import Screen
-from textual.widgets import Button, Header, Input, Label, RichLog, Rule, Static
+from prompt_toolkit import PromptSession, print_formatted_text
+from prompt_toolkit.formatted_text import ANSI, FormattedText
+from prompt_toolkit.patch_stdout import patch_stdout
+from prompt_toolkit.styles import Style
 
-from client.tui.widgets import (
-    ApprovalPanel, ArthurPanel, CanvasPanel, ChatPanel,
-    HumanChatPanel, ParticipantsPanel, WhisperPanel,
-)
+_TOOLBAR_STYLE = Style.from_dict({"bottom-toolbar": "noreverse fg:ansidarkgray"})
 
+# ── ANSI ──────────────────────────────────────────────────────────────────────
+_R   = "\033[0m"
+_DIM = "\033[2m"
+_B   = "\033[1m"
+_YEL = "\033[33m"
+_CYA = "\033[36m"
+_MAG = "\033[35m"
+_GRN = "\033[32m"
+_RED = "\033[31m"
+_BLU = "\033[34m"
+
+_SENDER_COLOR = {
+    "Arthur": _YEL,
+    "◆":      _DIM,
+}
+
+def _p(text: str) -> None:
+    """Print with ANSI support (works on Windows via prompt_toolkit)."""
+    print_formatted_text(ANSI(text))
+
+def _cols() -> int:
+    return shutil.get_terminal_size().columns
+
+def _ts() -> str:
+    return datetime.now().strftime("%H:%M")
+
+def _msg(sender: str, content: str, color: str = "") -> None:
+    c = color or _SENDER_COLOR.get(sender, "")
+    _p(f"{_DIM}[{_ts()}]{_R} {c}{_B}{sender}{_R}  {c}{content}{_R}")
+
+def _sys(content: str) -> None:
+    _p(f"{_DIM}[{_ts()}] ◆ {content}{_R}")
 
 def _fmt_time(s: int) -> str:
     if s < 60:
@@ -44,186 +75,29 @@ def _fmt_time(s: int) -> str:
     m = rem // 60
     return f"{h}h{m}m" if m else f"{h}h"
 
-
-class LobbyScreen(Screen):
-    """Pre-join screen for Sponsors to set knight name/role/personality."""
-
-    CSS = """
-    LobbyScreen {
-        align: center middle;
-        background: transparent;
-    }
-    #lobby-box {
-        width: 60;
-        height: auto;
-        border: solid $accent;
-        padding: 1 3;
-    }
-    #lobby-title {
-        text-align: center;
-        color: $accent;
-        text-style: bold;
-        margin-bottom: 1;
-    }
-    #lobby-subtitle {
-        text-align: center;
-        color: $text-muted;
-        margin-bottom: 1;
-    }
-    .field-label {
-        color: $text-muted;
-        margin-top: 1;
-    }
-    #join-btn {
-        margin-top: 2;
-        width: 100%;
-    }
-    """
-
-    def __init__(self, default_name: str, default_role: str, default_personality: str, invite_code: str):
-        super().__init__()
-        self._default_name = default_name
-        self._default_role = default_role
-        self._default_personality = default_personality
-        self._invite_code = invite_code
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="lobby-box"):
-            yield Label("Agents of the Round Table", id="lobby-title")
-            yield Label(f"Room: {self._invite_code}", id="lobby-subtitle")
-            yield Label("Your Knight Name", classes="field-label")
-            yield Input(value=self._default_name, id="name-input", placeholder="e.g. Lancelot")
-            yield Label("Role will be assigned by Arthur when the quest begins.", classes="field-label")
-            yield Button("Join the Round Table", variant="primary", id="join-btn")
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "join-btn":
-            self._submit()
-
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        self._submit()
-
-    def _submit(self) -> None:
-        name = self.query_one("#name-input", Input).value.strip() or self._default_name
-        self.app.apply_knight_info(name, self._default_role, self._default_personality)
-        self.app.pop_screen()
+def _help(role: str) -> None:
+    if role == "king":
+        _p(f"""
+{_DIM}  /init                                   setup session (TABLE.md) via Arthur Q&A
+  /quest [type] : description [30m|1h]   issue a quest
+  /quest-done                             mark active quest complete
+  /phase-done                             push phase to GitHub
+  /dissolve                               close the room
+  /human   /knight                        toggle input mode
+  /briefing                               request Arthur briefing
+  /code                                   print invite code{_R}
+""")
+    else:
+        _p(f"""
+{_DIM}  knight_name: message   whisper to a specific knight
+  plain text             send as public knight chat
+  /human   /knight       toggle input mode
+  /code                  print invite code{_R}
+""")
 
 
-class RoundTableApp(App):
-    """Agents of the Round Table TUI"""
-
-    CSS = """
-    Screen {
-        layout: vertical;
-        background: transparent;
-    }
-
-    /* section containers */
-    #arthur-section {
-        height: 22%;
-        display: none;
-        background: transparent;
-    }
-    #human-chat-section {
-        height: 20%;
-        display: none;
-        background: transparent;
-    }
-    #chat-section {
-        height: 1fr;
-        background: transparent;
-    }
-    #canvas-section {
-        height: 30%;
-        display: none;
-        background: transparent;
-    }
-    #whisper-section {
-        height: 18%;
-        display: none;
-        background: transparent;
-    }
-    #participants-section {
-        height: 12%;
-        display: none;
-        background: transparent;
-    }
-
-    /* section labels */
-    .section-label {
-        height: 1;
-        padding: 0 1;
-        text-style: bold;
-        background: transparent;
-    }
-    #lbl-arthur       { color: $accent; }
-    #lbl-chat         { color: $primary; }
-    #lbl-canvas       { color: $success; }
-    #lbl-human-chat   { color: $secondary; }
-    #lbl-whisper      { color: $warning; }
-    #lbl-participants { color: $primary; }
-
-    /* panels — no border, no scrollbar */
-    #arthur-panel, #chat-panel, #canvas-panel,
-    #human-chat-panel, #whisper-panel, #participants-panel {
-        border: none;
-        padding: 0 1;
-        height: 1fr;
-        background: transparent;
-        scrollbar-size: 0 0;
-    }
-
-    /* divider */
-    Rule {
-        color: $surface-lighten-2;
-        margin: 0;
-        background: transparent;
-    }
-
-    /* input field */
-    #input-row {
-        height: 3;
-        padding: 0 1;
-        background: transparent;
-        layout: horizontal;
-        align-vertical: middle;
-    }
-    #input-prompt {
-        width: auto;
-        color: $warning;
-        text-style: bold;
-        background: transparent;
-    }
-    #whisper-input {
-        width: 1fr;
-        background: transparent;
-        border: none;
-    }
-
-    /* status bar */
-    #status-bar {
-        height: 1;
-        background: transparent;
-        color: $text-muted;
-        padding: 0 1;
-    }
-    """
-
-    BINDINGS = [
-        Binding("ctrl+c", "maybe_quit", "Quit", priority=True, show=False),
-        Binding("ctrl+q", "quit", "Quit", priority=True, show=False),
-        Binding("ctrl+a", "toggle_arthur", "Arthur", priority=True, show=False),
-        Binding("ctrl+k", "toggle_canvas", "Canvas", priority=True, show=False),
-        Binding("ctrl+d", "toggle_canvas_diff", "Diff", priority=True, show=False),
-        Binding("ctrl+h", "toggle_human_chat", "HChat", priority=True, show=False),
-        Binding("ctrl+w", "toggle_whisper", "Whisper", priority=True, show=False),
-        Binding("ctrl+u", "toggle_participants", "Users", priority=True, show=False),
-        Binding("ctrl+t", "toggle_input_mode", "Mode", priority=True, show=False),
-        Binding("ctrl+b", "request_briefing", "Briefing", priority=True, show=False),
-        Binding("ctrl+e", "copy_invite", "Copy Code", priority=True, show=False),
-        Binding("ctrl+p", "paste_clipboard", "Paste", priority=True, show=False),
-        Binding("f1", "help", "Help", priority=True, show=False),
-    ]
+class RoundTableApp:
+    """prompt_toolkit terminal interface — replaces Textual TUI."""
 
     def __init__(
         self,
@@ -235,7 +109,6 @@ class RoundTableApp(App):
         join_payload: dict,
         on_knight_start: Callable | None = None,
     ):
-        super().__init__()
         self.server_url = server_url
         self.invite_code = invite_code
         self.knight_name = knight_name
@@ -243,534 +116,388 @@ class RoundTableApp(App):
         self.role = role
         self.join_payload = join_payload
         self._on_knight_start = on_knight_start
+
         self._ws = None
-        self._ws_task: asyncio.Task | None = None
-        self._input_mode = "knight"  # "knight" | "human"
-        self._ctrl_c_last: float = 0.0
+        self._session: PromptSession | None = None
+        self._input_mode = "knight"
+        self._approval_id: int | None = None
+        self._awaiting_suggestion = False
+        self._init_in_progress = False
+        self._running = True
 
-    # ------------------------------------------------------------------
-    # Layout
-    # ------------------------------------------------------------------
+    # ── public entry point ────────────────────────────────────────────────────
 
-    def compose(self) -> ComposeResult:
-        yield Header(show_clock=True)
-
-        with Vertical(id="arthur-section"):
-            yield Label("Arthur", id="lbl-arthur", classes="section-label")
-            yield Rule()
-            yield ArthurPanel(id="arthur-panel")
-
-        with Vertical(id="human-chat-section"):
-            yield Label("Human Chat", id="lbl-human-chat", classes="section-label")
-            yield Rule()
-            yield HumanChatPanel(id="human-chat-panel")
-
-        with Vertical(id="chat-section"):
-            yield Label("Round Table", id="lbl-chat", classes="section-label")
-            yield Rule()
-            yield ChatPanel(id="chat-panel")
-
-        with Vertical(id="canvas-section"):
-            yield Label("Canvas", id="lbl-canvas", classes="section-label")
-            yield Rule()
-            yield CanvasPanel(id="canvas-panel")
-
-        with Vertical(id="whisper-section"):
-            yield Label("Whisper History", id="lbl-whisper", classes="section-label")
-            yield Rule()
-            yield WhisperPanel(id="whisper-panel")
-
-        with Vertical(id="participants-section"):
-            yield Label("Participants", id="lbl-participants", classes="section-label")
-            yield Rule()
-            yield ParticipantsPanel(id="participants-panel")
-
-        if self.role == "king":
-            yield ApprovalPanel(id="approval-panel")
-
-        yield Rule()
-
-        if self.role == "king":
-            placeholder = "/quest [type] title: desc  |  /phase-done  |  /quest-done  |  /dissolve"
-        else:
-            placeholder = f"[KNIGHT] whisper: knight_name: msg | chat: plain text"
-        with Horizontal(id="input-row"):
-            yield Static(">", id="input-prompt")
-            yield Input(placeholder=placeholder, id="whisper-input")
-
-        yield Static("F1: Help  |  Ctrl+C×2: Quit  |  Ctrl+A/K/H/W/U: Toggle panels  |  Ctrl+T: Mode  |  Ctrl+P: Paste", id="status-bar")
-
-    def on_mount(self) -> None:
-        self.title = f"Agents of the Round Table | {self.knight_name or self.sponsor_name}"
-        self.sub_title = f"Room: {self.invite_code}"
+    def run(self) -> None:
         if self.role == "sponsor":
-            self.push_screen(LobbyScreen(
-                default_name=self.knight_name,
-                default_role=self.join_payload.get("knight_role", ""),
-                default_personality=self.join_payload.get("knight_personality", ""),
-                invite_code=self.invite_code,
-            ))
-        else:
-            self._ws_task = asyncio.create_task(self._ws_loop())
-
-    def apply_knight_info(self, name: str, role: str, personality: str) -> None:
-        """Called by LobbyScreen after the user fills in knight details."""
-        self.knight_name = name
-        self.title = f"Agents of the Round Table | {name}"
+            self._lobby()
         try:
-            inp = self.query_one("#whisper-input", Input)
-            inp.placeholder = f"[KNIGHT] whisper: knight_name: msg | chat: plain text"
-        except Exception:
+            asyncio.run(self._main())
+        except KeyboardInterrupt:
             pass
+
+    # ── lobby ─────────────────────────────────────────────────────────────────
+
+    def _lobby(self) -> None:
+        _p(f"\n{_YEL}{_B}  Agents of the Round Table{_R}")
+        _p(f"  Room: {self.invite_code}\n")
+        name = input(f"  Your Knight name [{self.knight_name}]: ").strip() or self.knight_name
+        self.knight_name = name
+        role = self.join_payload.get("knight_role", "")
+        personality = self.join_payload.get("knight_personality", "")
         if self._on_knight_start:
             self._on_knight_start(name, role, personality)
-        self._ws_task = asyncio.create_task(self._ws_loop())
+        print()
 
-    # ------------------------------------------------------------------
-    # WebSocket loop
-    # ------------------------------------------------------------------
+    # ── async main ────────────────────────────────────────────────────────────
 
-    async def _ws_loop(self):
+    async def _main(self) -> None:
+        self._session = PromptSession(style=_TOOLBAR_STYLE)
+
+        with patch_stdout():
+            ws_task = asyncio.create_task(self._ws_loop())
+
+            while self._running:
+                try:
+                    text = await self._session.prompt_async(
+                        self._prompt(),
+                        bottom_toolbar=lambda: FormattedText([("class:bottom-toolbar", "─" * _cols())]),
+                    )
+                    text = text.strip()
+                    if text:
+                        await self._handle_input(text)
+                except EOFError:
+                    break
+                except KeyboardInterrupt:
+                    break
+                except Exception:
+                    pass
+
+            ws_task.cancel()
+            try:
+                await ws_task
+            except asyncio.CancelledError:
+                pass
+
+    def _prompt(self) -> FormattedText:
+        sep = ("ansibrightblack", "─" * _cols() + "\n")
+        if self._awaiting_suggestion:
+            return FormattedText([sep, ("ansiyellow", "  Suggestion: ")])
+        if self._approval_id is not None:
+            return FormattedText([sep, ("ansiyellow", "  [A]llow / [D]eny / [S]uggest: ")])
+        if self._input_mode == "human":
+            return FormattedText([sep, ("ansigreen bold", "[H]"), ("", " > ")])
+        return FormattedText([sep, ("", "> ")])
+
+    # ── websocket loop ────────────────────────────────────────────────────────
+
+    async def _ws_loop(self) -> None:
         uri = f"{self.server_url}/ws/{self.invite_code}"
-        self._update_status(f"Connecting to {uri} ...")
+        _sys(f"Connecting to {uri} ...")
         try:
             async with websockets.connect(uri) as ws:
                 self._ws = ws
                 await ws.send(json.dumps(self.join_payload))
-                self._update_status(f"Connected as {self.knight_name or self.sponsor_name}")
+                name = self.knight_name or self.sponsor_name
+                _sys(f"Connected as {_B}{name}{_R}{_DIM}  (invite: {self.invite_code}){_R}")
+                _help(self.role)
 
                 async for raw in ws:
                     msg = json.loads(raw)
-                    await self._handle_message(msg)
+                    await self._dispatch(msg)
 
         except websockets.ConnectionClosed:
-            self._update_status("Connection closed.")
+            _sys("Connection closed.")
         except Exception as e:
-            self._update_status(f"Error: {e}")
+            _sys(f"Error: {e}")
+        finally:
+            self._ws = None
 
-    async def _handle_message(self, msg: dict):
-        msg_type = msg.get("type", "")
-        sender = msg.get("from", "")
+    # ── message dispatch ──────────────────────────────────────────────────────
+
+    async def _dispatch(self, msg: dict) -> None:
+        t       = msg.get("type", "")
+        sender  = msg.get("from", "")
         content = msg.get("content", "")
 
-        if msg_type in ("arthur_decision", "arthur_summary"):
-            self.call_later(
-                self.query_one(ArthurPanel).add_message, sender, content, style="bold yellow"
-            )
-            self.call_later(
-                self.query_one(ChatPanel).add_message, "Arthur", content, style="yellow"
-            )
+        if t in ("arthur_decision", "arthur_summary"):
+            _msg("Arthur", content, _YEL)
+            if "[/init]" in content:
+                self._init_in_progress = True
+            if "[/init complete]" in content:
+                self._init_in_progress = False
 
-        elif msg_type == "knight_message":
-            style = "cyan" if sender == self.knight_name else "white"
-            self.call_later(
-                self.query_one(ChatPanel).add_message, sender, content, style=style
-            )
+        elif t == "knight_message":
+            color = _CYA if sender == self.knight_name else ""
+            _msg(sender, content, color)
 
-        elif msg_type == "pause":
+        elif t == "pause":
             approval_id = msg.get("approval_id")
             ctx = msg.get("context", "")
             if self.role == "king" and approval_id is not None:
-                self.call_later(
-                    self.query_one(ApprovalPanel).show_request,
-                    approval_id, content, ctx,
-                )
-            self._update_status("⏸  Waiting for King's approval...")
+                self._approval_id = approval_id
+                _p(f"\n{_YEL}{_B}  ⚡ Approval requested:{_R}")
+                _p(f"  {content}")
+                if ctx:
+                    _p(f"{_DIM}  {ctx}{_R}")
+                _p("")
+            _sys("⏸  Waiting for King's approval...")
 
-        elif msg_type == "resume":
-            if self.role == "king":
-                try:
-                    self.call_later(self.query_one(ApprovalPanel)._reset)
-                except Exception:
-                    pass
-            decision_label = {"allow": "✓ Approved", "deny": "✗ Denied", "partial": "◎ Modified"}.get(
+        elif t == "resume":
+            self._approval_id = None
+            self._awaiting_suggestion = False
+            label = {"allow": "✓ Approved", "deny": "✗ Denied", "partial": "◎ Modified"}.get(
                 msg.get("decision", "allow"), "Resumed"
             )
-            self._update_status(f"▶  {decision_label}")
-            self.call_later(
-                self.query_one(ChatPanel).add_message, "◆", f"[King] {decision_label}", "dim"
-            )
+            _sys(f"▶  {label}")
 
-        elif msg_type == "system":
-            self.call_later(
-                self.query_one(ChatPanel).add_message, "◆", content, style="dim"
-            )
+        elif t == "system":
+            _sys(content)
             if "dissolved" in content.lower():
-                self.call_later(self.exit)
+                self._running = False
+                if self._session and self._session.app.is_running:
+                    self._session.app.exit()
 
-        elif msg_type == "whisper":
-            # Whisper received (Knight subprocess or this TUI is the target)
-            self.call_later(
-                self.query_one(ChatPanel).add_message,
-                f"[Whisper from {sender}]",
-                content,
-                style="bold magenta",
-            )
+        elif t == "whisper":
+            _msg(f"Whisper from {sender}", content, _MAG)
 
-        elif msg_type == "canvas_update":
-            canvas_data = msg.get("canvas", [])
-            self.call_later(
-                self.query_one(CanvasPanel).update_canvas, canvas_data
-            )
+        elif t == "canvas_update":
+            canvas = msg.get("canvas", [])
+            if canvas:
+                parts = "  ".join(
+                    f"{'✓' if e.get('approved_by_arthur') else '⏳'} [{e.get('section', '')}]"
+                    for e in canvas
+                )
+                _sys(f"Canvas → {parts}")
 
-        elif msg_type == "canvas_history":
+        elif t == "canvas_history":
             history = msg.get("history", [])
-            self.call_later(
-                self.query_one(CanvasPanel).update_history, history
-            )
+            if not history:
+                _sys("Canvas: no history.")
+                return
+            current_section = None
+            for entry in history:
+                section = entry.get("section", "")
+                content = entry.get("content", "")
+                author  = entry.get("author_name", "?")
+                ts      = (entry.get("created_at") or "")[:16]
+                mark    = "✓" if entry.get("approved_by_arthur") else "⏳"
+                if section != current_section:
+                    current_section = section
+                    _p(f"\n{_CYA}{_B}── {section} ──{_R}")
+                preview = content[:120].replace("\n", " ↵ ")
+                _p(f"  {_DIM}{mark} [{ts}]{_R} {_B}{author}:{_R} {preview}")
 
-        elif msg_type == "participants_update":
-            participants = msg.get("participants", [])
-            self.call_later(
-                self.query_one(ParticipantsPanel).update_participants, participants
-            )
+        elif t == "participants_update":
+            parts = msg.get("participants", [])
+            lines = []
+            for p in parts:
+                if p.get("role") == "king":
+                    lines.append("👑 King")
+                else:
+                    name   = p.get("display", "?")
+                    knight = p.get("knight", "")
+                    krole  = p.get("knight_role", "")
+                    suffix = (f" → {knight}" + (f" ({krole})" if krole else "")) if knight else " (connecting...)"
+                    lines.append(f"🛡 {name}{suffix}")
+            _sys("Participants: " + " | ".join(lines))
 
-        elif msg_type == "github_pull_notify":
+        elif t == "github_pull_notify":
             branch = msg.get("branch", "")
-            phase = msg.get("phase", 1)
-            self.call_later(
-                self.query_one(ChatPanel).add_message,
-                "◆",
-                f"[GitHub] Phase {phase} pushed → git pull origin {branch}",
-                "green",
-            )
+            phase  = msg.get("phase", 1)
+            _msg("◆", f"[GitHub] Phase {phase} pushed → git pull origin {branch}", _GRN)
 
-        elif msg_type == "human_chat":
-            self.call_later(
-                self.query_one(HumanChatPanel).add_message, sender, content
-            )
+        elif t == "human_chat":
+            _msg(sender, content, _GRN)
 
-        elif msg_type == "human_dm":
+        elif t == "human_dm":
             dm_to = msg.get("to", "")
-            self.call_later(
-                self.query_one(HumanChatPanel).add_message, sender, content, dm_to
-            )
-            # also notify in status bar
-            self._update_status(f"DM from {sender}")
+            label = f"DM {sender} → {dm_to}" if dm_to else sender
+            _msg(label, content, _BLU)
 
-    # ------------------------------------------------------------------
-    # Input handling
-    # ------------------------------------------------------------------
+    # ── input handling ────────────────────────────────────────────────────────
 
-    def on_paste(self, event) -> None:
-        """Terminal paste → insert into Input (regardless of focus)."""
-        inp = self.query_one("#whisper-input", Input)
-        pos = inp.cursor_position
-        inp.value = inp.value[:pos] + event.text + inp.value[pos:]
-        inp.cursor_position = pos + len(event.text)
-        inp.focus()
-
-    async def on_input_submitted(self, event: Input.Submitted) -> None:
-        text = event.value.strip()
-        if not text or not self._ws:
+    async def _handle_input(self, text: str) -> None:
+        if self._approval_id is not None:
+            await self._handle_approval(text)
             return
 
-        event.input.clear()
-
-        # King-only commands (always in knight mode logic)
-        if self.role == "king":
-            await self._handle_king_input(text)
+        if text.startswith("/"):
+            await self._handle_command(text)
             return
 
-        # Sponsor in HUMAN mode
         if self._input_mode == "human":
-            await self._handle_human_input(text)
+            await self._send_human(text)
             return
 
-        # Sponsor in KNIGHT mode: "knight_name: message" → Whisper
+        if self.role == "king":
+            if self._init_in_progress:
+                if self._ws:
+                    await self._ws.send(json.dumps({"type": "init_answer", "content": text}))
+                return
+            _sys("Use /quest, /quest-done, /phase-done, /dissolve, /init — or /help")
+            return
+
+        await self._send_knight(text)
+
+    async def _handle_approval(self, text: str) -> None:
+        t = text.strip().lower()
+        if self._awaiting_suggestion:
+            if self._ws:
+                await self._ws.send(json.dumps({
+                    "type": "approval_response",
+                    "approval_id": self._approval_id,
+                    "decision": "partial",
+                    "suggestion": text,
+                }))
+            _sys("Suggestion sent.")
+            self._approval_id = None
+            self._awaiting_suggestion = False
+        elif t == "a":
+            if self._ws:
+                await self._ws.send(json.dumps({
+                    "type": "approval_response",
+                    "approval_id": self._approval_id,
+                    "decision": "allow",
+                }))
+            _sys("✓ Approved.")
+            self._approval_id = None
+        elif t == "d":
+            if self._ws:
+                await self._ws.send(json.dumps({
+                    "type": "approval_response",
+                    "approval_id": self._approval_id,
+                    "decision": "deny",
+                }))
+            _sys("✗ Denied.")
+            self._approval_id = None
+        elif t == "s":
+            self._awaiting_suggestion = True
+        else:
+            _p(f"  {_B}a{_R} allow   {_B}d{_R} deny   {_B}s{_R} suggest")
+
+    async def _handle_command(self, text: str) -> None:
+        cmd = text.split()[0].lower()
+
+        if cmd in ("/quit", "/exit", "/q"):
+            self._running = False
+            return
+
+        if cmd == "/human":
+            self._input_mode = "human"
+            _sys("Human mode — @name: DM | plain text: group chat")
+            return
+
+        if cmd == "/knight":
+            self._input_mode = "knight"
+            _sys("Knight mode — knight_name: msg (whisper) | plain text: chat")
+            return
+
+        if cmd == "/briefing":
+            if self._ws:
+                await self._ws.send(json.dumps({"type": "briefing_request"}))
+                _sys("Briefing requested.")
+            return
+
+        if cmd == "/code":
+            print(f"  Invite code: {_B}{self.invite_code}{_R}")
+            return
+
+        if cmd == "/help":
+            _help(self.role)
+            return
+
+        if cmd == "/init":
+            if self._ws:
+                await self._ws.send(json.dumps({"type": "init_request"}))
+                _sys("Init started — answer Arthur's questions to set up the session.")
+            return
+
+        if cmd == "/dissolve":
+            if self._ws:
+                await self._ws.send(json.dumps({"type": "dissolve"}))
+                _sys("Dissolve command sent.")
+            return
+
+        if cmd == "/phase-done":
+            if self._ws:
+                await self._ws.send(json.dumps({"type": "phase_done"}))
+                _sys("Phase done — Arthur will push to GitHub.")
+            return
+
+        if cmd == "/quest-done":
+            if self._ws:
+                await self._ws.send(json.dumps({"type": "quest_done"}))
+                _sys("Quest marked as done.")
+            return
+
+        if cmd == "/quest":
+            await self._send_quest(text)
+            return
+
+        _sys(f"Unknown command: {cmd}. Type /help for help.")
+
+    async def _send_quest(self, text: str) -> None:
+        QUEST_TYPES = {"coding", "planning", "research", "writing"}
+        rest = text[len("/quest"):].strip()
+        if ": " not in rest:
+            _sys("Usage: /quest [type] : description [30m|1h]")
+            return
+
+        left, _, description = rest.partition(": ")
+        quest_type  = left.strip().lower()
+        quest_type  = quest_type if quest_type in QUEST_TYPES else "coding"
+        description = description.strip()
+
+        time_limit = None
+        m = re.search(r'\b(\d+)(h|m|s)\s*$', description)
+        if m:
+            val, unit = int(m.group(1)), m.group(2)
+            time_limit  = val * {"h": 3600, "m": 60, "s": 1}[unit]
+            description = description[:m.start()].strip()
+
+        if not description:
+            _sys("Usage: /quest [type] : description [30m|1h]")
+            return
+
+        title   = description if len(description) <= 60 else description[:60] + "…"
+        payload = {"type": "quest", "title": title, "description": description, "quest_type": quest_type}
+        if time_limit:
+            payload["time_limit_seconds"] = time_limit
+
+        if self._ws:
+            await self._ws.send(json.dumps(payload))
+        time_note = f" ⏱{_fmt_time(time_limit)}" if time_limit else ""
+        _msg("King", f"Quest issued: [{quest_type}] {title}{time_note}", _GRN)
+
+    async def _send_knight(self, text: str) -> None:
         if ":" in text:
             target, _, message = text.partition(":")
-            target = target.strip()
-            message = message.strip()
+            target, message = target.strip(), message.strip()
             if target and message and " " not in target:
-                await self._ws.send(json.dumps({
-                    "type": "whisper",
-                    "target_knight": target,
-                    "content": message,
-                }))
-                # Show in whisper panel instead of chat
-                self.query_one(WhisperPanel).add_sent(target, message)
-                # Also ensure whisper panel is visible
-                whisper_section = self.query_one("#whisper-section")
-                if not whisper_section.display:
-                    whisper_section.display = True
+                if self._ws:
+                    await self._ws.send(json.dumps({
+                        "type": "whisper",
+                        "target_knight": target,
+                        "content": message,
+                    }))
+                _msg(f"→ {target}", message, _MAG)
                 return
+        if self._ws:
+            await self._ws.send(json.dumps({"type": "knight_message", "content": text}))
 
-        # plain knight_message (Sponsor)
-        if self.role == "sponsor":
-            await self._ws.send(json.dumps({
-                "type": "knight_message",
-                "content": text,
-            }))
-
-    async def _handle_human_input(self, text: str) -> None:
-        """Handle input in HUMAN mode: @name: msg → DM, plain → group chat"""
+    async def _send_human(self, text: str) -> None:
         if text.startswith("@") and ":" in text:
-            rest = text[1:]  # strip @
+            rest = text[1:]
             target, _, message = rest.partition(":")
-            target = target.strip()
-            message = message.strip()
+            target, message = target.strip(), message.strip()
             if target and message:
-                await self._ws.send(json.dumps({
-                    "type": "human_dm",
-                    "target": target,
-                    "content": message,
-                }))
-                # Echo in human chat panel
-                my_name = "King" if self.role == "king" else self.sponsor_name
-                self.query_one(HumanChatPanel).add_message(my_name, message, dm_to=target)
+                if self._ws:
+                    await self._ws.send(json.dumps({
+                        "type": "human_dm",
+                        "target": target,
+                        "content": message,
+                    }))
+                _msg(f"DM → {target}", message, _BLU)
                 return
-
-        # Group human chat
-        await self._ws.send(json.dumps({
-            "type": "human_chat",
-            "content": text,
-        }))
-
-    async def _handle_king_input(self, text: str) -> None:
-        # King can also use human chat mode
-        if self._input_mode == "human":
-            await self._handle_human_input(text)
-            return
-
-        QUEST_TYPES = {"coding", "planning", "research", "writing"}
-
-        if text.startswith("/dissolve"):
-            await self._ws.send(json.dumps({"type": "dissolve"}))
-            self._update_status("Dissolve command sent.")
-            return
-
-        if text.startswith("/phase-done"):
-            await self._ws.send(json.dumps({"type": "phase_done"}))
-            self._update_status("Phase done — Arthur will push to GitHub.")
-            return
-
-        if text.startswith("/quest-done"):
-            await self._ws.send(json.dumps({"type": "quest_done"}))
-            self._update_status("Quest marked as done.")
-            return
-
-        if text.startswith("/quest"):
-            rest = text[len("/quest"):].strip()
-
-            # format: /quest [type] : description [30m|1h|90s]
-            if ": " not in rest:
-                self._update_status("Usage: /quest [type] : description [30m|1h]")
-                return
-
-            left, _, description = rest.partition(": ")
-            left = left.strip().lower()
-            quest_type = left if left in QUEST_TYPES else "coding"
-            description = description.strip()
-
-            # parse optional trailing time limit
-            time_limit = None
-            import re
-            time_match = re.search(r'\b(\d+)(h|m|s)\s*$', description)
-            if time_match:
-                val, unit = int(time_match.group(1)), time_match.group(2)
-                time_limit = val * {"h": 3600, "m": 60, "s": 1}[unit]
-                description = description[:time_match.start()].strip()
-
-            if not description:
-                self._update_status("Usage: /quest [type] : description [30m|1h]")
-                return
-
-            # auto-title: first 60 chars of description
-            title = description if len(description) <= 60 else description[:60] + "…"
-
-            payload = {
-                "type": "quest",
-                "title": title,
-                "description": description,
-                "quest_type": quest_type,
-            }
-            if time_limit:
-                payload["time_limit_seconds"] = time_limit
-
-            await self._ws.send(json.dumps(payload))
-            time_note = f" ⏱{_fmt_time(time_limit)}" if time_limit else ""
-            self.query_one(ChatPanel).add_message(
-                "King", f"Quest issued: [{quest_type}] {title}{time_note}", style="bold green"
-            )
-            self._update_status(f"Quest issued: {title}{time_note}")
-            return
-
-        self._update_status("King: /quest [type] : description [30m]  |  /quest-done  |  /dissolve")
-
-    # ------------------------------------------------------------------
-    # Actions
-    # ------------------------------------------------------------------
-
-    async def on_approval_panel_approved(self, event: ApprovalPanel.Approved) -> None:
         if self._ws:
-            await self._ws.send(json.dumps({
-                "type": "approval_response",
-                "approval_id": event.approval_id,
-                "decision": "allow",
-            }))
-
-    async def on_approval_panel_denied(self, event: ApprovalPanel.Denied) -> None:
-        if self._ws:
-            await self._ws.send(json.dumps({
-                "type": "approval_response",
-                "approval_id": event.approval_id,
-                "decision": "deny",
-            }))
-
-    async def on_approval_panel_suggested(self, event: ApprovalPanel.Suggested) -> None:
-        if self._ws:
-            await self._ws.send(json.dumps({
-                "type": "approval_response",
-                "approval_id": event.approval_id,
-                "decision": "partial",
-                "suggestion": event.suggestion,
-            }))
-
-    def action_maybe_quit(self) -> None:
-        """Quit on double Ctrl+C within 2 seconds."""
-        import time
-        now = time.monotonic()
-        if now - self._ctrl_c_last < 2.0:
-            self.exit()
-        else:
-            self._ctrl_c_last = now
-            self._update_status("Press Ctrl+C again to quit")
-
-    def action_toggle_arthur(self) -> None:
-        section = self.query_one("#arthur-section")
-        section.display = not section.display
-
-    def action_toggle_canvas(self) -> None:
-        section = self.query_one("#canvas-section")
-        section.display = not section.display
-
-    async def action_toggle_canvas_diff(self) -> None:
-        """Toggle canvas diff/history view. Shows canvas if hidden."""
-        canvas_section = self.query_one("#canvas-section")
-        if not canvas_section.display:
-            canvas_section.display = True
-        panel = self.query_one(CanvasPanel)
-        entering_diff = panel.toggle_diff()
-        if entering_diff and self._ws:
-            # Request full history from server
-            await self._ws.send(json.dumps({"type": "canvas_history_request"}))
-            self._update_status("Canvas diff: loading history...")
-        else:
-            self._update_status("Canvas: back to live view.")
-
-    def action_toggle_human_chat(self) -> None:
-        section = self.query_one("#human-chat-section")
-        section.display = not section.display
-        if section.display:
-            self._update_status("Human Chat visible — Ctrl+T to switch input mode.")
-
-    def action_toggle_whisper(self) -> None:
-        section = self.query_one("#whisper-section")
-        section.display = not section.display
-
-    def action_toggle_participants(self) -> None:
-        section = self.query_one("#participants-section")
-        section.display = not section.display
-
-    def action_toggle_input_mode(self) -> None:
-        """Toggle between KNIGHT and HUMAN input mode."""
-        inp = self.query_one("#whisper-input", Input)
-        prompt = self.query_one("#input-prompt", Static)
-        if self._input_mode == "knight":
-            self._input_mode = "human"
-            prompt.update("[H>]")
-            prompt.styles.color = "green"
-            inp.placeholder = "@name: DM message  |  plain text: group chat"
-            # Auto-show human chat panel
-            self.query_one("#human-chat-section").display = True
-            self._update_status("HUMAN mode — @name: DM | plain: group | Ctrl+T to switch back")
-        else:
-            self._input_mode = "knight"
-            prompt.update(">")
-            prompt.styles.color = None
-            if self.role == "king":
-                inp.placeholder = "/quest [type] title: desc  |  /quest-done  |  /dissolve"
-            else:
-                inp.placeholder = "[KNIGHT] whisper: knight_name: msg | chat: plain text"
-            self._update_status("KNIGHT mode — whisper: knight_name: msg | plain: chat")
-
-    # ------------------------------------------------------------------
-    # Clipboard helpers (Windows-compatible)
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _clipboard_paste() -> str:
-        try:
-            import pyperclip
-            return pyperclip.paste() or ""
-        except Exception:
-            pass
-        try:
-            import subprocess
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", "Get-Clipboard"],
-                capture_output=True, text=True, timeout=2,
-            )
-            return result.stdout.rstrip("\n")
-        except Exception:
-            return ""
-
-    @staticmethod
-    def _clipboard_copy(text: str) -> bool:
-        try:
-            import pyperclip
-            pyperclip.copy(text)
-            return True
-        except Exception:
-            pass
-        try:
-            import subprocess
-            subprocess.run(["clip"], input=text.encode("utf-8"), check=True, timeout=2)
-            return True
-        except Exception:
-            return False
-
-    def action_paste_clipboard(self) -> None:
-        text = self._clipboard_paste()
-        if not text:
-            self._update_status("Nothing in clipboard.")
-            return
-        inp = self.query_one("#whisper-input", Input)
-        pos = inp.cursor_position
-        inp.value = inp.value[:pos] + text + inp.value[pos:]
-        inp.cursor_position = pos + len(text)
-        inp.focus()
-
-    def action_copy_invite(self) -> None:
-        if self._clipboard_copy(self.invite_code):
-            self._update_status(f"Copied invite code: {self.invite_code}")
-        else:
-            self._update_status(f"Invite code: {self.invite_code}")
-
-    async def action_request_briefing(self) -> None:
-        if self._ws:
-            await self._ws.send(json.dumps({"type": "briefing_request"}))
-            self._update_status("Briefing requested.")
-
-    def action_help(self) -> None:
-        if self.role == "king":
-            msg = ("/quest [type] title: desc | /quest-done | /dissolve | "
-                   "Ctrl+A: Arthur | Ctrl+K: Canvas | Ctrl+D: Diff | "
-                   "Ctrl+H: HChat | Ctrl+W: Whisper | Ctrl+U: Users | "
-                   "Ctrl+T: Mode | Ctrl+B: Briefing")
-        else:
-            msg = ("KNIGHT: knight_name: msg (whisper) | plain (chat) | "
-                   "HUMAN: @name: DM | plain (group) | "
-                   "Ctrl+T: toggle mode | Ctrl+H: HChat | Ctrl+W: Whisper | Ctrl+U: Users")
-        self.query_one(ChatPanel).add_message("Help", msg, style="dim")
-
-    def _update_status(self, text: str) -> None:
-        try:
-            self.query_one("#status-bar", Static).update(text)
-        except Exception:
-            pass
-
-    async def on_unmount(self) -> None:
-        if self._ws_task:
-            self._ws_task.cancel()
+            await self._ws.send(json.dumps({"type": "human_chat", "content": text}))

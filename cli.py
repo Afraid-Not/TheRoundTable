@@ -7,6 +7,7 @@ rdt join CODE         Join a room (Sponsor + Knight)
 
 import argparse
 import os
+import random
 import re
 import sys
 import subprocess
@@ -19,19 +20,60 @@ from pathlib import Path
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _global_knight_path() -> Path:
+    """~/.config/rdt/knight.yaml — global default knight config"""
+    return Path.home() / ".config" / "rdt" / "knight.yaml"
+
+
+_RANDOM_KNIGHT_NAMES = [
+    "Merlin", "Lancelot", "Galahad", "Percival", "Gawain",
+    "Tristan", "Bors", "Bedivere", "Kay", "Gareth",
+]
+_RANDOM_ROLES = [
+    "Backend Developer", "Frontend Developer", "Full-Stack Developer",
+    "Systems Architect", "Data Engineer", "DevOps Engineer",
+    "Security Engineer", "ML Engineer",
+]
+_RANDOM_PERSONALITIES = [
+    "Concise and logical.",
+    "Creative and collaborative.",
+    "Methodical and thorough.",
+    "Bold and decisive.",
+    "Curious and analytical.",
+    "Pragmatic and efficient.",
+]
+
+
+def _auto_generate_knight() -> None:
+    """Auto-generate global knight config on first run if absent."""
+    global_path = _global_knight_path()
+    if global_path.exists():
+        return
+    name = random.choice(_RANDOM_KNIGHT_NAMES)
+    role = random.choice(_RANDOM_ROLES)
+    personality = random.choice(_RANDOM_PERSONALITIES)
+    global_path.parent.mkdir(parents=True, exist_ok=True)
+    global_path.write_text(
+        f'name: "{name}"\nrole: "{role}"\npersonality: "{personality}"\n',
+        encoding="utf-8",
+    )
+    print(f"  ✦ Auto-created knight profile: {name} ({role})")
+    print(f"    Edit with: rdt knight init --force\n")
+
+
 def _find_knight_yaml() -> str | None:
-    """Auto-search for knight.yaml in the current directory"""
-    for candidate in [Path("knight.yaml"), Path("config/knight_template.yaml")]:
+    """Auto-search for knight.yaml: local → global fallback"""
+    for candidate in [Path("knight.yaml"), Path("config/knight_template.yaml"), _global_knight_path()]:
         if candidate.exists():
             return str(candidate)
     return None
 
 
-def _drain(proc: subprocess.Popen, prefix: str) -> None:
-    """Print subprocess stdout from a background thread"""
-    for line in proc.stdout:
-        sys.stdout.write(f"[{prefix}] {line}")
-        sys.stdout.flush()
+def _drain(proc: subprocess.Popen, log_path: str) -> None:
+    """Write subprocess stdout to a log file (silent)."""
+    with open(log_path, "a", encoding="utf-8", buffering=1) as f:
+        for line in proc.stdout:
+            f.write(line)
 
 
 def _kill(*procs: subprocess.Popen) -> None:
@@ -127,8 +169,9 @@ def cmd_king(args) -> int:
     print(f"  ║  Saved to    : .room              ║")
     print(f"  ╚══════════════════════════════════╝\n")
 
-    # Continue printing server logs (background)
-    threading.Thread(target=_drain, args=(server_proc, "server"), daemon=True).start()
+    # Drain server logs to file (silent)
+    threading.Thread(target=_drain, args=(server_proc, "rdt-server.log"), daemon=True).start()
+    print(f"  Logs → rdt-server.log / rdt-arthur.log\n")
 
     _local = "localhost" if host == "0.0.0.0" else host
     server_url = f"ws://{_local}:{port}"
@@ -145,7 +188,7 @@ def cmd_king(args) -> int:
         encoding="utf-8",
         bufsize=1,
     )
-    threading.Thread(target=_drain, args=(arthur_proc, "arthur"), daemon=True).start()
+    threading.Thread(target=_drain, args=(arthur_proc, "rdt-arthur.log"), daemon=True).start()
     time.sleep(0.5)
 
     # 3) King TUI (runs directly on the main thread)
@@ -242,12 +285,15 @@ def cmd_join(args) -> int:
     # Search for knight.yaml
     knight_yaml = args.knight or _find_knight_yaml()
     if not knight_yaml:
-        print(
-            "Cannot find knight.yaml.\n"
-            "Create knight.yaml in the current directory or specify with --knight PATH.",
-            file=sys.stderr,
-        )
-        return 1
+        print("No knight.yaml found. Let's create your global Knight profile.\n")
+        # Inline init flow (same as `rdt knight init`)
+        class _FakeArgs:
+            knight_cmd = "init"
+            force = False
+        result = cmd_knight(_FakeArgs())
+        if result != 0:
+            return result
+        knight_yaml = str(_global_knight_path())
 
     # -s HOST:PORT → ws://HOST:PORT
     server = args.server
@@ -319,10 +365,51 @@ def cmd_join(args) -> int:
 
 
 # ---------------------------------------------------------------------------
+# rdt knight
+# ---------------------------------------------------------------------------
+
+def cmd_knight(args) -> int:
+    global_path = _global_knight_path()
+
+    if args.knight_cmd == "show":
+        if global_path.exists():
+            print(f"Global knight config: {global_path}\n")
+            print(global_path.read_text(encoding="utf-8"))
+        else:
+            print(f"No global knight config found at {global_path}")
+            print("Run `rdt knight init` to create one.")
+        return 0
+
+    if args.knight_cmd == "init":
+        if global_path.exists() and not args.force:
+            print(f"Already exists: {global_path}")
+            print("Use --force to overwrite.")
+            return 1
+
+        print("Creating global knight config...\n")
+        name = input("  Knight name  (e.g. Merlin):       ").strip() or "Merlin"
+        role = input("  Knight role  (e.g. Backend Dev):  ").strip() or "Developer"
+        personality = input("  Personality  (e.g. Concise and logical): ").strip() or "Concise and logical."
+
+        global_path.parent.mkdir(parents=True, exist_ok=True)
+        global_path.write_text(
+            f'name: "{name}"\nrole: "{role}"\npersonality: "{personality}"\n',
+            encoding="utf-8",
+        )
+        print(f"\n  Saved to {global_path}")
+        print("  `rdt join CODE` will use this config automatically from any directory.")
+        return 0
+
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    _auto_generate_knight()
+
     from importlib.metadata import version as _pkg_version, PackageNotFoundError
     try:
         _version = _pkg_version("agents-of-the-round-table")
@@ -365,12 +452,22 @@ def main() -> None:
                         help="Path to knight.yaml (default: auto-search ./knight.yaml)")
     join_p.add_argument("--sponsor", default="Sponsor", help="Sponsor name (default: Sponsor)")
 
+    # rdt knight
+    knight_p = sub.add_parser("knight", help="Manage global knight config")
+    knight_sub = knight_p.add_subparsers(dest="knight_cmd", required=True)
+    knight_sub.add_parser("init", help="Create global knight.yaml (~/.config/rdt/knight.yaml)").add_argument(
+        "--force", action="store_true", help="Overwrite existing config"
+    )
+    knight_sub.add_parser("show", help="Show current global knight config")
+
     args = parser.parse_args()
 
     if args.command == "king":
         sys.exit(cmd_king(args))
     elif args.command == "join":
         sys.exit(cmd_join(args))
+    elif args.command == "knight":
+        sys.exit(cmd_knight(args))
 
 
 if __name__ == "__main__":
