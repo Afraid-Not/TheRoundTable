@@ -68,6 +68,22 @@ manager = ConnectionManager()
 # per-room pause state (awaiting approval)
 _room_paused: dict[int, bool] = {}
 
+# pending sponsor join approvals: participant_id → asyncio.Event
+_pending_joins: dict[int, asyncio.Event] = {}
+_join_decisions: dict[int, bool] = {}   # True = allow, False = deny
+
+
+async def _find_king(room_id: int) -> int | None:
+    async with get_db() as db:
+        cur = await db.execute(
+            "SELECT id FROM participants WHERE room_id = ? AND role = 'king' AND left_at IS NULL",
+            (room_id,),
+        )
+        row = await cur.fetchone()
+    if row and row["id"] in manager._connections:
+        return row["id"]
+    return None
+
 
 # ---------------------------------------------------------------------------
 # App lifecycle
@@ -101,6 +117,24 @@ async def create_room(req: CreateRoomRequest):
         await db.commit()
         room_id = cursor.lastrowid
     return {"room_id": room_id, "invite_code": invite_code}
+
+
+@app.get("/rooms/{invite_code}/knights")
+async def get_room_knights(invite_code: str):
+    async with get_db() as db:
+        cur = await db.execute(
+            "SELECT * FROM room WHERE invite_code = ? AND dissolved_at IS NULL",
+            (invite_code,),
+        )
+        room = await cur.fetchone()
+        if not room:
+            raise HTTPException(404, "Room not found")
+        cur2 = await db.execute(
+            "SELECT knight_name FROM participants WHERE room_id = ? AND left_at IS NULL AND knight_name IS NOT NULL",
+            (room["id"],),
+        )
+        rows = await cur2.fetchall()
+    return {"knights": [r["knight_name"] for r in rows]}
 
 
 @app.get("/rooms/{invite_code}")
@@ -216,6 +250,40 @@ async def _websocket_handler(ws: WebSocket, invite_code: str):
     else:
         label = f"Sponsor({sponsor_name})"
     print(f"[+] {label} joined room {room_id}", flush=True)
+
+    # ── Sponsor approval gate ───────────────────────────────────────────
+    # Only TUI connections (sponsor without knight_name) need King approval.
+    # Knight subprocesses carry knight_name and are pre-authorised.
+    if role == "sponsor" and not knight_name:
+        king_pid = await _find_king(room_id)
+        if king_pid is not None:
+            event = asyncio.Event()
+            _pending_joins[participant_id] = event
+            await manager.send(participant_id, {
+                "type": "join_pending",
+                "content": "The King is appointing knights. Please wait...",
+            })
+            await manager.send(king_pid, {
+                "type": "pending_join",
+                "participant_id": participant_id,
+                "sponsor_name": sponsor_name,
+            })
+            try:
+                await asyncio.wait_for(event.wait(), timeout=120)
+            except asyncio.TimeoutError:
+                _join_decisions[participant_id] = False
+            allowed = _join_decisions.pop(participant_id, True)
+            _pending_joins.pop(participant_id, None)
+            if not allowed:
+                await manager.send(participant_id, {
+                    "type": "join_denied",
+                    "content": "The King has denied your entry.",
+                })
+                manager.disconnect(participant_id)
+                await ws.close(code=4003, reason="Denied by King")
+                return
+            await manager.send(participant_id, {"type": "join_approved"})
+    # ────────────────────────────────────────────────────────────────────
 
     # broadcast entry notification
     await _log_and_broadcast(
@@ -670,6 +738,14 @@ async def _handle_message(
             "content": content,
             "ts": datetime.utcnow().isoformat(),
         })
+
+    elif msg_type == "join_approval" and role == "king":
+        target_pid = data.get("participant_id")
+        decision = data.get("decision", "allow")
+        event = _pending_joins.get(target_pid)
+        if event:
+            _join_decisions[target_pid] = (decision == "allow")
+            event.set()
 
     elif msg_type == "human_dm" and role in ("king", "sponsor"):
         target_name = data.get("target", "")

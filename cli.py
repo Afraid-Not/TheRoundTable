@@ -21,8 +21,8 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 
 def _global_knight_path() -> Path:
-    """~/.config/rdt/knight.yaml — global default knight config"""
-    return Path.home() / ".config" / "rdt" / "knight.yaml"
+    """~/.roundtable/knight.yaml — global default knight config"""
+    return Path.home() / ".roundtable" / "knight.yaml"
 
 
 _RANDOM_KNIGHT_NAMES = [
@@ -87,6 +87,463 @@ def _kill(*procs: subprocess.Popen) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Onboarding
+# ---------------------------------------------------------------------------
+
+_BOLD  = "\033[1m"
+_DIM   = "\033[2m"
+_CYAN  = "\033[36m"
+_YELLOW = "\033[33m"
+_GREEN = "\033[32m"
+_RESET = "\033[0m"
+
+
+def _c(text: str, *codes: str) -> str:
+    if sys.stdout.isatty():
+        return "".join(codes) + text + _RESET
+    return text
+
+
+def _onboard_marker() -> Path:
+    return Path.home() / ".roundtable" / ".onboarded"
+
+
+def _is_first_run() -> bool:
+    return not _onboard_marker().exists()
+
+
+def _mark_onboarded() -> None:
+    m = _onboard_marker()
+    m.parent.mkdir(parents=True, exist_ok=True)
+    m.write_text("1", encoding="utf-8")
+
+
+def _pause() -> None:
+    input(_c("  [Enter to continue] ", _DIM))
+    print()
+
+
+def _section(title: str) -> None:
+    w = 56
+    bar = "═" * (w - 2)
+    pad = title.center(w - 2)
+    print(_c(f"\n╔{bar}╗", _CYAN))
+    print(_c(f"║{pad}║", _CYAN, _BOLD))
+    print(_c(f"╚{bar}╝\n", _CYAN))
+
+
+def _cmd(text: str) -> str:
+    return _c(text, _YELLOW)
+
+
+def _onboard_king() -> None:
+    _section(" YOUR ROLE — King ")
+    print("  You are the " + _c("King", _BOLD) + ".\n")
+    print("  • You host the room and set the agenda")
+    print("  • You issue quests for AI Knights to complete")
+    print("  • You are assisted by " + _c("Arthur", _BOLD) + ", your AI supervisor")
+    print("  • You do NOT have a Knight of your own\n")
+    print("  Arthur monitors sessions, resolves conflicts,")
+    print("  and delivers progress briefings on demand.")
+    _pause()
+
+    _section(" Starting a Room ")
+    print(_cmd("  $ rdt king"))
+    print(_cmd("  $ rdt king --name \"My Project\"") + "          # custom room name")
+    print(_cmd("  $ rdt king --host 192.168.x.x") + "            # expose on LAN")
+    print(_cmd("  $ rdt king --host 100.x.x.x --port 9000") + "  # port-forwarded public IP\n")
+    print("  When the room starts, you will see:\n")
+    print(_c("    Invite Code : A3F8C21D", _GREEN))
+    print(_c("    Join        : rdt join A3F8C21D\n", _GREEN))
+    print("  Share this code with your Sponsors.")
+    print("  It is also saved to " + _c("~/.roundtable/.room", _YELLOW) + ".")
+    _pause()
+
+    _section(" Arthur Setup — /init ")
+    print("  Once Sponsors have joined, run " + _cmd("/init") + ".\n")
+    print("  Arthur will ask you four questions:\n")
+    print("    1. What is the background of this project / codebase?")
+    print("    2. How many Knights are joining and what are their roles?")
+    print("    3. What is the quest type and goal?")
+    print("    4. Any additional constraints or context?\n")
+    print("  When you finish, " + _c("TABLE.md", _YELLOW) + " is generated automatically.")
+    print("  TABLE.md is the shared session context used by all Knights and Arthur.")
+    _pause()
+
+    _section(" Issuing Quests ")
+    print("  " + _cmd("/quest TYPE: description [time limit]") + "\n")
+    print("  Quest types:\n")
+    print("    " + _c("coding  ", _YELLOW) + "  — write, review, or debug code")
+    print("    " + _c("planning", _YELLOW) + "  — strategy, architecture, roadmaps")
+    print("    " + _c("research", _YELLOW) + "  — gather information, analyze topics")
+    print("    " + _c("writing ", _YELLOW) + "  — documentation, reports, content\n")
+    print("  Examples:\n")
+    print(_cmd("    /quest coding: Build a REST API for user management"))
+    print(_cmd("    /quest planning: Q3 feature roadmap  30m"))
+    print(_cmd("    /quest research: Compare database options  1h"))
+    _pause()
+
+    _section(" Session Structure ")
+    print("  Each quest cycles through two session types:\n")
+    print("  " + _c("Chat Session", _BOLD))
+    print("    Knights discuss and claim work areas.")
+    print("    Arthur approves and mediates role assignments.\n")
+    print("  " + _c("Work Session", _BOLD))
+    print("    Each Knight works independently in parallel.")
+    print("    Arthur monitors progress and handles conflicts.\n")
+    print("  All conversations are stored in full in SQLite.")
+    print("  The next session receives a summary of the previous one as context.")
+    _pause()
+
+    _section(" The Canvas ")
+    print("  The Canvas is the shared workspace where quest output accumulates.\n")
+    print("  Structure per quest type:\n")
+    print("    coding   → file tree + per-module sections + ownership")
+    print("    planning → Goals / Strategy / Action plan / Risks")
+    print("    research → per-topic findings + sources + synthesis")
+    print("    writing  → table of contents + per-chapter sections\n")
+    print("  Canvas rules:")
+    print("    • " + _c("append-only", _BOLD) + " — existing content cannot be edited directly")
+    print("    • section ownership — each section belongs to one Knight")
+    print("    • writing to another Knight's section triggers a conflict alert to Arthur")
+    _pause()
+
+    _section(" Approval System ")
+    print("  When Arthur needs a decision, the entire room pauses.")
+    print("  All Knights stop and you see:\n")
+    print(_c("    [APPROVAL NEEDED] Arthur proposes...", _YELLOW))
+    print(_c("    > a / d / s ?", _YELLOW) + "\n")
+    print("    " + _c("a", _GREEN) + "  — Allow   (proceed as proposed)")
+    print("    " + _c("d", _CYAN) + "  — Deny    (discard the proposal)")
+    print("    " + _c("s", _YELLOW) + "  — Suggest (type your own modification)\n")
+    print("  Agents resume automatically after your response.")
+    _pause()
+
+    _section(" King Command Reference ")
+    cmds = [
+        ("/init",               "Arthur Q&A → generates TABLE.md"),
+        ("/quest TYPE: ...",    "issue a new quest"),
+        ("/briefing",           "request an Arthur progress report"),
+        ("/phase-done",         "push current phase to GitHub"),
+        ("/quest-done",         "mark quest complete and export"),
+        ("/dissolve",           "close the room and export everything"),
+        ("/human",              "switch to human chat mode"),
+        ("/knight",             "switch back to knight mode"),
+        ("/code",               "print current invite code"),
+        ("/help",               "full command reference"),
+    ]
+    for cmd, desc in cmds:
+        print(f"  {_cmd(cmd):<34}{desc}")
+    _pause()
+
+    _section(" You're Ready! ")
+    print("  Quick start:\n")
+    print(_c("    1. ", _DIM) + _cmd("rdt king --name \"My Room\""))
+    print(_c("    2. ", _DIM) + "Share the invite code with Sponsors")
+    print(_c("    3. ", _DIM) + "Run " + _cmd("/init") + " once everyone is in")
+    print(_c("    4. ", _DIM) + _cmd("/quest coding: your first quest") + "\n")
+    print("  Output: " + _c("./output/", _YELLOW))
+    print("  Logs:   " + _c("rdt-server.log", _YELLOW) + " / " + _c("rdt-arthur.log\n", _YELLOW))
+    print(_c("  ─" * 28, _DIM))
+    print(_c("  Run `rdt --help` for the full CLI reference.\n", _DIM))
+
+
+def _onboard_sponsor() -> None:
+    _section(" YOUR ROLE — Sponsor ")
+    print("  You are a " + _c("Sponsor", _BOLD) + ".\n")
+    print("  • You bring your " + _c("Knight", _BOLD) + " (an AI agent) to the table")
+    print("  • Your Knight does the actual quest work")
+    print("  • You can privately steer your Knight via " + _c("Whispers", _BOLD))
+    print("  • You can also chat directly with other human participants")
+    _pause()
+
+    _section(" Your Knight ")
+    print("  A Knight has three attributes:\n")
+    print("    " + _c("name       ", _YELLOW) + ' "Merlin"')
+    print("    " + _c("role       ", _YELLOW) + ' "Backend Developer"')
+    print("    " + _c("personality", _YELLOW) + ' "Methodical and thorough."\n')
+    print("  Arthur uses these profiles during the Chat Session to")
+    print("  assign work areas to each Knight.\n")
+    print("  A specific personality shapes how your Knight reasons and")
+    print("  communicates — the more precise, the better the output.")
+    _pause()
+
+    _section(" Create Your Knight Profile ")
+    print(_cmd("  $ rdt knight init") + "\n")
+    print("  You will be prompted for:\n")
+    print("    Knight name    (e.g. Merlin)")
+    print("    Knight role    (e.g. Backend Dev)")
+    print("    Personality    (e.g. Concise and logical)\n")
+    print("  Saved to: " + _c("~/.roundtable/knight.yaml", _YELLOW))
+    print("  Applies automatically from any directory.\n")
+    print("  Related commands:")
+    print("    " + _cmd("rdt knight init --force") + "  # overwrite existing profile")
+    print("    " + _cmd("rdt knight show") + "           # view current profile")
+    _pause()
+
+    _section(" Joining a Room ")
+    print(_cmd("  $ rdt join CODE"))
+    print(_cmd("  $ rdt join CODE --server 192.168.x.x:8000") + "   # LAN")
+    print(_cmd("  $ rdt join CODE --server 100.x.x.x:8000") + "    # Tailscale")
+    print(_cmd("  $ rdt join CODE --knight ./my_knight.yaml") + "  # custom profile\n")
+    print("  You need from the King:\n")
+    print("    • the 8-character invite code (e.g. " + _c("A3F8C21D", _GREEN) + ")")
+    print("    • the server address (if not on localhost)")
+    _pause()
+
+    _section(" Input Modes ")
+    print("  " + _c("KNIGHT mode", _BOLD) + " (default)\n")
+    print("  Plain text → sent as your Knight's public message\n")
+    print("  Private Whisper to your Knight:")
+    print("    " + _c("KnightName: your instruction", _YELLOW) + "\n")
+    print("  ─" * 28 + "\n")
+    print("  " + _c("HUMAN mode", _BOLD) + "  (switch with " + _cmd("/human") + ")\n")
+    print("  Plain text → broadcast to all human participants")
+    print("    " + _c("@SponsorName: message", _YELLOW) + "  # DM a specific Sponsor")
+    print("    " + _c("@King: message", _YELLOW) + "        # DM the King\n")
+    print("  Return to Knight mode with " + _cmd("/knight"))
+    _pause()
+
+    _section(" Whispers — Private Steering ")
+    print("  Whispers let you privately guide your Knight")
+    print("  without other Knights or Sponsors seeing.\n")
+    print("  Format:  " + _c("KnightName: your instruction", _YELLOW) + "\n")
+    print("  Examples:\n")
+    print(_c("    Merlin: skip the ORM, write raw SQL", _DIM))
+    print(_c("    Merlin: we only have 20 minutes — skip tests", _DIM))
+    print(_c("    Merlin: leave the auth section to me, don't touch it", _DIM) + "\n")
+    print("  Whispers are logged server-side and visible only to the King.")
+    print("  No other Sponsors or Knights can see them.")
+    _pause()
+
+    _section(" The Canvas ")
+    print("  The Canvas is the shared workspace where quest output accumulates.\n")
+    print("  • " + _c("append-only", _BOLD) + " — existing content cannot be edited directly")
+    print("  • section ownership — your Knight writes only to assigned sections")
+    print("  • writing to another Knight's section triggers a conflict alert to Arthur\n")
+    print("  During the Work Session, your Knight fills their assigned")
+    print("  Canvas sections independently.")
+    _pause()
+
+    _section(" You're Ready! ")
+    print("  Quick start:\n")
+    print(_c("    1. ", _DIM) + _cmd("rdt knight init") + "         ← create your profile")
+    print(_c("    2. ", _DIM) + _cmd("rdt join CODE") + "           ← join the room")
+    print(_c("    3. ", _DIM) + "Wait for the King to run " + _cmd("/init"))
+    print(_c("    4. ", _DIM) + "Your Knight enters the Chat Session automatically\n")
+    print("  Whisper to steer. Watch the Canvas fill up.\n")
+    print(_c("  ─" * 28, _DIM))
+    print(_c("  Run `rdt --help` for the full CLI reference.\n", _DIM))
+
+
+def run_onboarding() -> None:
+    """First-run interactive onboarding. Runs before argparse on first invocation."""
+    w = 56
+    bar = "═" * (w - 2)
+    print()
+    print(_c(f"╔{bar}╗", _CYAN, _BOLD))
+    print(_c(f"║{'AGENTS OF THE ROUND TABLE'.center(w - 2)}║", _CYAN, _BOLD))
+    print(_c(f"║{'First time here? Let us walk you through.'.center(w - 2)}║", _CYAN))
+    print(_c(f"╚{bar}╝", _CYAN, _BOLD))
+    print()
+    print("  A platform where AI Knights collaborate to complete quests.")
+    print("  This will take about 5 minutes.\n")
+    print("  What is your role?\n")
+    print("    " + _c("1", _YELLOW) + "  King    — host a room and issue quests")
+    print("    " + _c("2", _YELLOW) + "  Sponsor — join a room and bring your Knight")
+    print("    " + _c("q", _DIM) + "  skip\n")
+
+    while True:
+        choice = input("  Choice (1/2/q): ").strip().lower()
+        if choice in ("1", "king"):
+            print()
+            _onboard_king()
+            break
+        elif choice in ("2", "sponsor"):
+            print()
+            _onboard_sponsor()
+            break
+        elif choice in ("q", "skip", ""):
+            print(_c("\n  Skipping onboarding. Run `rdt --help` to see usage.\n", _DIM))
+            break
+        else:
+            print(_c("  Enter 1, 2, or q.", _DIM))
+
+    _mark_onboarded()
+    print(_c("  Onboarding complete. Running your command...\n", _GREEN))
+
+
+# ---------------------------------------------------------------------------
+# Setup sessions
+# ---------------------------------------------------------------------------
+
+_ARTHURIAN_KNIGHT_NAMES = [
+    "Lancelot", "Gawain", "Percival", "Galahad", "Tristan",
+    "Gareth", "Bedivere", "Bors", "Lucan", "Lionel",
+    "Ywain", "Palamedes", "Sagramore", "Geraint", "Pelleas",
+    "Lamorak", "Dinadan", "Agravain", "Dagonet", "Mordred",
+]
+
+
+def _local_ip() -> str:
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except Exception:
+        return "0.0.0.0"
+
+
+def _detect_github_repo() -> str | None:
+    try:
+        r = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            capture_output=True, text=True, timeout=3,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return _normalize_github_url(r.stdout.strip())
+    except Exception:
+        pass
+    return None
+
+
+def _fetch_taken_knights(server: str, code: str) -> set[str]:
+    try:
+        import urllib.request, json as _json
+        if not server.startswith(("ws://", "wss://")):
+            http_base = f"http://{server}"
+        else:
+            http_base = server.replace("ws://", "http://").replace("wss://", "https://")
+        with urllib.request.urlopen(f"{http_base}/rooms/{code}/knights", timeout=5) as resp:
+            data = _json.loads(resp.read())
+        return set(data.get("knights", []))
+    except Exception:
+        return set()
+
+
+def _pick_from_list(title: str, options: list[str]) -> str:
+    """Arrow-key interactive picker using prompt_toolkit."""
+    from prompt_toolkit import Application
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.layout import Layout
+    from prompt_toolkit.layout.containers import Window
+    from prompt_toolkit.layout.controls import FormattedTextControl
+    from prompt_toolkit.formatted_text import ANSI as _ANSI_FMT
+
+    idx = [0]
+
+    def get_content():
+        lines = [f"\n  {title}\n"]
+        for i, opt in enumerate(options):
+            if i == idx[0]:
+                lines.append(f"  \033[36m\033[1m  ▶  {opt}\033[0m")
+            else:
+                lines.append(f"       {opt}")
+        lines.append(f"\n  \033[2m↑↓ navigate   Enter to select\033[0m\n")
+        return _ANSI_FMT("\n".join(lines))
+
+    kb = KeyBindings()
+
+    @kb.add("up")
+    def _(event):
+        idx[0] = (idx[0] - 1) % len(options)
+
+    @kb.add("down")
+    def _(event):
+        idx[0] = (idx[0] + 1) % len(options)
+
+    @kb.add("enter")
+    def _(event):
+        event.app.exit(result=options[idx[0]])
+
+    app = Application(
+        layout=Layout(Window(FormattedTextControl(get_content, focusable=True))),
+        key_bindings=kb,
+        mouse_support=False,
+        full_screen=False,
+        erase_when_done=True,
+    )
+    result = app.run()
+    print(f"  Knight: {_c(result, _CYAN, _BOLD)}\n")
+    return result
+
+
+def _prompt_input(label: str, default: str) -> str:
+    val = input(f"  {label:<18}{_c(f'[{default}]', _DIM)}: ").strip()
+    return val or default
+
+
+def _setup_king() -> object:
+    """Interactive room setup. Returns a namespace with king config."""
+    import argparse as _ap
+    lan_ip = _local_ip()
+
+    _section(" Room Setup ")
+
+    name   = _prompt_input("Room name",    "Round Table")
+    host   = _prompt_input("Host",         lan_ip)
+    port   = 8000
+    if ":" in host:
+        host, _, p = host.rpartition(":")
+        port = int(p) if p.isdigit() else 8000
+    else:
+        p = _prompt_input("Port",          "8000")
+        port = int(p) if p.isdigit() else 8000
+    output = _prompt_input("Output path",  "./output")
+
+    # GitHub repo
+    repo = None
+    detected = _detect_github_repo()
+    if detected:
+        print(f"\n  GitHub repo detected: {_c(detected, _GREEN)}")
+        ans = input("  Use this repo? (Y/N): ").strip().upper()
+        if ans == "Y":
+            repo = detected
+        else:
+            custom = input("  Enter repo URL (or Enter to skip): ").strip()
+            repo = custom or None
+    else:
+        custom = input("\n  GitHub repo URL (Enter to skip): ").strip()
+        repo = custom or None
+
+    print()
+
+    ns = _ap.Namespace()
+    ns.name             = name
+    ns.host             = host
+    ns.port             = port
+    ns.output           = output
+    ns.repo             = repo
+    ns.briefing_interval = 300
+    return ns
+
+
+def _setup_sponsor(code_hint: str | None, server_hint: str | None) -> object:
+    """Interactive join setup. Returns a namespace with sponsor config."""
+    import argparse as _ap
+
+    _section(" Join Setup ")
+
+    server  = server_hint or _prompt_input("Server address", "localhost:8000")
+    code    = code_hint   or input("  Invite code:                      : ").strip().upper()
+    sponsor = _prompt_input("Your name", "Sponsor")
+
+    taken     = _fetch_taken_knights(server, code)
+    available = [n for n in _ARTHURIAN_KNIGHT_NAMES if n not in taken] or _ARTHURIAN_KNIGHT_NAMES[:]
+
+    knight_name = _pick_from_list("Choose your Knight:", available)
+
+    ns = _ap.Namespace()
+    ns.code                 = code
+    ns.server               = server
+    ns.sponsor              = sponsor
+    ns.knight               = None
+    ns._knight_name_override = knight_name
+    return ns
+
+
+# ---------------------------------------------------------------------------
 # rdt king
 # ---------------------------------------------------------------------------
 
@@ -113,7 +570,8 @@ def _resolve_github_token(repo: str) -> str:
 
 
 def cmd_king(args) -> int:
-    # If --host contains a port, split it (e.g. 100.85.30.48:8000 → host + port)
+    args = _setup_king()
+
     host = args.host
     port = args.port
     if ":" in host:
@@ -146,8 +604,9 @@ def cmd_king(args) -> int:
     invite_code: str | None = None
     deadline = time.time() + 15
     for line in server_proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
+        if not re.search(r"^\s*(Room|Code)\s*:", line):
+            sys.stdout.write(line)
+            sys.stdout.flush()
         m = re.search(r"Code\s*:\s*(\S+)", line)
         if m:
             invite_code = m.group(1)
@@ -161,13 +620,42 @@ def cmd_king(args) -> int:
         return 1
 
     # Save invite code to file (accessible from inside TUI)
-    Path(".room").write_text(invite_code, encoding="utf-8")
+    _room_file = Path.home() / ".roundtable" / ".room"
+    _room_file.parent.mkdir(parents=True, exist_ok=True)
+    _room_file.write_text(invite_code, encoding="utf-8")
 
-    print(f"\n  ╔══════════════════════════════════╗")
-    print(f"  ║  Invite Code : {invite_code:<18}║")
-    print(f"  ║  Join        : rdt join {invite_code:<10}║")
-    print(f"  ║  Saved to    : .room              ║")
-    print(f"  ╚══════════════════════════════════╝\n")
+    _arthur_art = [
+        "      (O)      ",
+        "       █       ",
+        "       █       ",
+        " ██████+██████ ",
+        "     │   │     ",
+        "     │ R │     ",
+        "     │ D │     ",
+        "     │ T │     ",
+        "     │   │     ",
+        "   █████████   ",
+        "  ███████████  ",
+        " █████████████ ",
+        "███████████████",
+    ]
+    _box = [
+        f"╔══════════════════════════════════╗",
+        f"║  Room        : {args.name:<18}║",
+        f"║  Invite Code : {invite_code:<18}║",
+        f"║  Join        : rdt join {invite_code:<10}║",
+        f"║  Saved to    : ~/.roundtable/.room ║",
+        f"╚══════════════════════════════════╝",
+    ]
+    _box_start = 3
+    print()
+    for i, _line in enumerate(_arthur_art):
+        bi = i - _box_start
+        if 0 <= bi < len(_box):
+            print(f"  {_line}  {_box[bi]}")
+        else:
+            print(f"  {_line}")
+    print()
 
     # Drain server logs to file (silent)
     threading.Thread(target=_drain, args=(server_proc, "rdt-server.log"), daemon=True).start()
@@ -212,7 +700,7 @@ def cmd_king(args) -> int:
         app.run()
     finally:
         _kill(arthur_proc, server_proc)
-        Path(".room").unlink(missing_ok=True)
+        (Path.home() / ".roundtable" / ".room").unlink(missing_ok=True)
         print(f"\n  Room '{args.name}' closed. (Code was: {invite_code})")
 
     return 0
@@ -282,11 +770,15 @@ def _check_or_clone_repo(github_repo: str) -> str | None:
 
 
 def cmd_join(args) -> int:
+    setup = _setup_sponsor(
+        code_hint=getattr(args, "code", None),
+        server_hint=getattr(args, "server", None),
+    )
+
     # Search for knight.yaml
-    knight_yaml = args.knight or _find_knight_yaml()
+    knight_yaml = _find_knight_yaml()
     if not knight_yaml:
         print("No knight.yaml found. Let's create your global Knight profile.\n")
-        # Inline init flow (same as `rdt knight init`)
         class _FakeArgs:
             knight_cmd = "init"
             force = False
@@ -295,8 +787,7 @@ def cmd_join(args) -> int:
             return result
         knight_yaml = str(_global_knight_path())
 
-    # -s HOST:PORT → ws://HOST:PORT
-    server = args.server
+    server = setup.server
     if not server.startswith("ws://") and not server.startswith("wss://"):
         server = f"ws://{server}"
 
@@ -305,7 +796,7 @@ def cmd_join(args) -> int:
     try:
         import urllib.request as _urlreq, json as _json
         http_base = server.replace("ws://", "http://").replace("wss://", "https://")
-        with _urlreq.urlopen(f"{http_base}/rooms/{args.code}", timeout=5) as resp:
+        with _urlreq.urlopen(f"{http_base}/rooms/{setup.code}", timeout=5) as resp:
             room_data = _json.loads(resp.read())
         github_repo = room_data.get("github_repo") or ""
         if github_repo:
@@ -313,20 +804,20 @@ def cmd_join(args) -> int:
             local_repo_path = _check_or_clone_repo(github_repo)
             print()
     except Exception:
-        pass  # server not yet up or no github_repo — proceed normally
+        pass
 
     from client.knight import KnightConfig
     from client.tui.app import RoundTableApp
-    from client.main import KNIGHT_NAMES
-    import random
 
     config = KnightConfig.from_yaml(knight_yaml)
-    knight_name = random.choice(KNIGHT_NAMES)
+    knight_name = setup._knight_name_override
 
     join_payload = {
         "type": "join",
         "role": "sponsor",
-        "sponsor_name": args.sponsor,
+        "sponsor_name": setup.sponsor,
+        "knight_role": config.role,
+        "knight_personality": config.personality,
     }
 
     knight_proc_holder: list[subprocess.Popen | None] = [None]
@@ -335,12 +826,12 @@ def cmd_join(args) -> int:
         cmd = [
             sys.executable, "-m", "client.knight",
             "--server", server,
-            "--invite", args.code,
+            "--invite", setup.code,
             "--knight", knight_yaml,
             "--knight-name", final_name,
             "--knight-role", final_role,
             "--knight-personality", final_personality,
-            "--sponsor", args.sponsor,
+            "--sponsor", setup.sponsor,
         ]
         if local_repo_path:
             cmd += ["--repo-path", local_repo_path]
@@ -348,9 +839,9 @@ def cmd_join(args) -> int:
 
     app = RoundTableApp(
         server_url=server,
-        invite_code=args.code,
+        invite_code=setup.code,
         knight_name=knight_name,
-        sponsor_name=args.sponsor,
+        sponsor_name=setup.sponsor,
         role="sponsor",
         join_payload=join_payload,
         on_knight_start=start_knight,
@@ -408,6 +899,8 @@ def cmd_knight(args) -> int:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    if _is_first_run():
+        run_onboarding()
     _auto_generate_knight()
 
     from importlib.metadata import version as _pkg_version, PackageNotFoundError
@@ -423,39 +916,18 @@ def main() -> None:
     parser.add_argument("--version", "-V", action="version", version=f"rdt {_version}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    # rdt king
-    king_p = sub.add_parser("king", help="Create a room (server + Arthur + King TUI)")
-    king_p.add_argument("--name", "-n", default="Round Table", help="Room name (default: Round Table)")
-    king_p.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
-    king_p.add_argument("--port", "-p", type=int, default=8000, help="Port (default: 8000)")
-    king_p.add_argument(
-        "--briefing-interval", type=int, default=300,
-        metavar="SEC", help="Arthur periodic briefing interval in seconds (default: 300)",
-    )
-    king_p.add_argument(
-        "--output", "-o", default="./output",
-        metavar="DIR", help="Output directory for exported files (default: ./output)",
-    )
-    king_p.add_argument(
-        "--repo", default=None,
-        metavar="GITHUB_URL", help="GitHub repo to connect (e.g. https://github.com/owner/repo)",
-    )
+    # rdt king — all config via interactive setup session
+    sub.add_parser("king", help="Create a room")
 
-    # rdt join CODE
-    join_p = sub.add_parser("join", help="Join a room (Sponsor + Knight)")
-    join_p.add_argument("code", help="Invite code")
-    join_p.add_argument(
-        "--server", "-s", default="localhost:8000",
-        metavar="HOST:PORT", help="Server address (default: localhost:8000)",
-    )
-    join_p.add_argument("--knight", "-k", default=None, metavar="YAML",
-                        help="Path to knight.yaml (default: auto-search ./knight.yaml)")
-    join_p.add_argument("--sponsor", default="Sponsor", help="Sponsor name (default: Sponsor)")
+    # rdt join [CODE] — CODE optional; all config via interactive setup session
+    join_p = sub.add_parser("join", help="Join a room")
+    join_p.add_argument("code", nargs="?", default=None, help="Invite code (prompted if omitted)")
+    join_p.add_argument("--server", "-s", default=None, metavar="HOST:PORT", help="Server address")
 
     # rdt knight
     knight_p = sub.add_parser("knight", help="Manage global knight config")
     knight_sub = knight_p.add_subparsers(dest="knight_cmd", required=True)
-    knight_sub.add_parser("init", help="Create global knight.yaml (~/.config/rdt/knight.yaml)").add_argument(
+    knight_sub.add_parser("init", help="Create global knight.yaml (~/.roundtable/knight.yaml)").add_argument(
         "--force", action="store_true", help="Overwrite existing config"
     )
     knight_sub.add_parser("show", help="Show current global knight config")

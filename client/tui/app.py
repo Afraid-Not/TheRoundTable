@@ -123,13 +123,16 @@ class RoundTableApp:
         self._approval_id: int | None = None
         self._awaiting_suggestion = False
         self._init_in_progress = False
+        self._pending_join: dict | None = None  # pending sponsor join request (King side)
         self._running = True
 
     # ── public entry point ────────────────────────────────────────────────────
 
     def run(self) -> None:
         if self.role == "sponsor":
-            self._lobby()
+            # Show brief connecting info — knight subprocess starts after King approves
+            _p(f"\n{_YEL}{_B}  Agents of the Round Table{_R}")
+            _p(f"  Joining room {_B}{self.invite_code}{_R} as {_B}{self.sponsor_name}{_R} / Knight: {_B}{self.knight_name}{_R}\n")
         try:
             asyncio.run(self._main())
         except KeyboardInterrupt:
@@ -180,6 +183,8 @@ class RoundTableApp:
 
     def _prompt(self) -> FormattedText:
         sep = ("ansibrightblack", "─" * _cols() + "\n")
+        if self._pending_join is not None:
+            return FormattedText([sep, ("ansiyellow", "  [A]llow / [D]eny: ")])
         if self._awaiting_suggestion:
             return FormattedText([sep, ("ansiyellow", "  Suggestion: ")])
         if self._approval_id is not None:
@@ -257,6 +262,31 @@ class RoundTableApp:
                 if self._session and self._session.app.is_running:
                     self._session.app.exit()
 
+        elif t == "pending_join":
+            # King receives a sponsor join request
+            pid = msg.get("participant_id")
+            sponsor = msg.get("sponsor_name", "?")
+            self._pending_join = msg
+            _p(f"\n{_YEL}{_B}  ⚔  Join Request{_R}")
+            _p(f"  Sponsor: {_B}{sponsor}{_R}")
+            _p(f"  {_YEL}[A]llow / [D]eny{_R}\n")
+
+        elif t == "join_pending":
+            _sys(msg.get("content", "The King is appointing knights. Please wait..."))
+
+        elif t == "join_approved":
+            _sys("You have been granted entry to the round table.")
+            if self._on_knight_start:
+                role_val = self.join_payload.get("knight_role", "")
+                personality = self.join_payload.get("knight_personality", "")
+                self._on_knight_start(self.knight_name, role_val, personality)
+
+        elif t == "join_denied":
+            _sys(msg.get("content", "The King has denied your entry."))
+            self._running = False
+            if self._session and self._session.app.is_running:
+                self._session.app.exit()
+
         elif t == "whisper":
             _msg(f"Whisper from {sender}", content, _MAG)
 
@@ -317,6 +347,10 @@ class RoundTableApp:
     # ── input handling ────────────────────────────────────────────────────────
 
     async def _handle_input(self, text: str) -> None:
+        if self._pending_join is not None:
+            await self._handle_join_approval(text)
+            return
+
         if self._approval_id is not None:
             await self._handle_approval(text)
             return
@@ -338,6 +372,31 @@ class RoundTableApp:
             return
 
         await self._send_knight(text)
+
+    async def _handle_join_approval(self, text: str) -> None:
+        t = text.strip().lower()
+        pid = self._pending_join.get("participant_id")
+        sponsor = self._pending_join.get("sponsor_name", "?")
+        if t == "a":
+            if self._ws:
+                await self._ws.send(json.dumps({
+                    "type": "join_approval",
+                    "participant_id": pid,
+                    "decision": "allow",
+                }))
+            _sys(f"✓ {sponsor} allowed.")
+            self._pending_join = None
+        elif t == "d":
+            if self._ws:
+                await self._ws.send(json.dumps({
+                    "type": "join_approval",
+                    "participant_id": pid,
+                    "decision": "deny",
+                }))
+            _sys(f"✗ {sponsor} denied.")
+            self._pending_join = None
+        else:
+            _p(f"  {_B}a{_R} allow   {_B}d{_R} deny")
 
     async def _handle_approval(self, text: str) -> None:
         t = text.strip().lower()

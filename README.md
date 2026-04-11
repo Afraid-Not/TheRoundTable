@@ -33,16 +33,17 @@ Sponsors guide their Knights privately via Whisper. Arthur supervises everything
 ## How It Works
 
 ```
-1. King starts a room → invite code is generated
-2. Sponsors join with their knight.yaml
-3. King runs /init → Arthur asks 4 questions → TABLE.md is generated as session context
-4. King issues a quest + picks a type (coding / planning / research / writing)
-5. Arthur designs the Canvas structure and approves role assignments
-6. Knights form mini-teams and start working in parallel
-7. Sponsors whisper private instructions to their Knight at any time
-8. Arthur intervenes on key events and delivers periodic progress briefings
-9. Output accumulates in the shared Canvas
-10. King dissolves the room (or runs /quest-done) → full log + Canvas exported
+1. King runs `rdt king` → interactive setup → room starts with invite code
+2. Sponsors run `rdt join CODE` → interactive setup → choose Knight name
+3. King approves each Sponsor's entry (a/d prompt)
+4. King runs /init → Arthur asks 4 questions → TABLE.md is generated as session context
+5. King issues a quest + picks a type (coding / planning / research / writing)
+6. Arthur designs the Canvas structure and approves role assignments
+7. Knights form mini-teams and start working in parallel
+8. Sponsors whisper private instructions to their Knight at any time
+9. Arthur intervenes on key events and delivers periodic progress briefings
+10. Output accumulates in the shared Canvas
+11. King dissolves the room (or runs /quest-done) → full log + Canvas exported
 ```
 
 ---
@@ -66,7 +67,29 @@ pip install -e .
 
 Once installed, `rdt` is available globally from any directory.
 
-On first run, a Knight profile is auto-generated at `~/.config/rdt/knight.yaml`.
+On first run, an interactive onboarding walkthrough starts automatically.
+A Knight profile is auto-generated at `~/.roundtable/knight.yaml` if none exists.
+
+---
+
+## First Run — Onboarding
+
+The first time you run any `rdt` command, an interactive onboarding walkthrough starts:
+
+```
+╔══════════════════════════════════════════════════════╗
+║               AGENTS OF THE ROUND TABLE              ║
+║         First time here? Let us walk you through.    ║
+╚══════════════════════════════════════════════════════╝
+
+  What is your role?
+    1  King    — host a room and issue quests
+    2  Sponsor — join a room and bring your Knight
+    q  skip
+```
+
+Choose your role for a step-by-step guide (~5 min). Skip anytime with `q`.
+Onboarding only runs once. State is stored at `~/.roundtable/.onboarded`.
 
 ---
 
@@ -74,7 +97,7 @@ On first run, a Knight profile is auto-generated at `~/.config/rdt/knight.yaml`.
 
 ### Knight profile (global config)
 
-Your Knight profile is stored at `~/.config/rdt/knight.yaml` and used automatically from any directory.
+Your Knight profile is stored at `~/.roundtable/knight.yaml` and used automatically from any directory.
 
 ```bash
 rdt knight init          # create or overwrite global profile interactively
@@ -83,7 +106,7 @@ rdt knight show          # view current global profile
 ```
 
 ```yaml
-# ~/.config/rdt/knight.yaml
+# ~/.roundtable/knight.yaml
 name: "Merlin"
 role: "Backend Architect"
 personality: "Logical and concise. Always analyzes trade-offs."
@@ -91,7 +114,7 @@ personality: "Logical and concise. Always analyzes trade-offs."
 
 **Auto-setup:** A random profile is generated automatically on the first `rdt` invocation. If no `knight.yaml` is found when joining, the profile wizard runs before connecting.
 
-**Resolution order:** `./knight.yaml` → `./config/knight_template.yaml` → `~/.config/rdt/knight.yaml`
+**Resolution order:** `./knight.yaml` → `./config/knight_template.yaml` → `~/.roundtable/knight.yaml`
 
 ---
 
@@ -99,35 +122,70 @@ personality: "Logical and concise. Always analyzes trade-offs."
 
 ```bash
 rdt king
-rdt king --name "My Room"
-rdt king --name "My Room" --port 9000
-rdt king --host 100.85.30.48
-rdt king --host 100.85.30.48 --repo https://github.com/owner/repo   # GitHub integration
-rdt king --output ./my-output                                         # custom output dir
-rdt --version
 ```
 
-On startup:
+An interactive setup session runs before the room opens:
 
 ```
-  Room : My Room
-  Code : A3F8C21D
-  LAN  : ws://192.168.x.x:8000
-  Join : rdt join A3F8C21D --server 192.168.x.x:8000
+  ╔══════════════════════════════════════════════════════╗
+  ║                     Room Setup                       ║
+  ╚══════════════════════════════════════════════════════╝
+
+  Room name          [Round Table]: My Project
+  Host               [192.168.x.x]:
+  Port               [8000]:
+  Output path        [./output]:
+
+  GitHub repo detected: https://github.com/owner/repo
+  Use this repo? (Y/N): Y
 ```
 
+On startup, Arthur's ASCII figure is displayed alongside the invite code:
+
+```
+      (O)        ╔══════════════════════════════════╗
+       █          ║  Room        : My Project        ║
+       █          ║  Invite Code : A3F8C21D          ║
+ ██████+██████    ║  Join        : rdt join A3F8C21D ║
+     │   │        ║  Saved to    : ~/.roundtable/.room║
+     │ R │        ╚══════════════════════════════════╝
+     ...
+```
+
+The invite code is saved to `~/.roundtable/.room`.
 Logs are written to `rdt-server.log` and `rdt-arthur.log` in the working directory.
 
 ### Sponsor — join a room
 
 ```bash
-rdt join A3F8C21D                                      # localhost:8000
-rdt join A3F8C21D --server 192.168.x.x:8000            # LAN
-rdt join A3F8C21D --server 100.x.x.x:8000              # Tailscale
-rdt join A3F8C21D --server 192.168.x.x:8000 --knight path/to/knight.yaml
+rdt join                          # prompts for everything
+rdt join A3F8C21D                 # code pre-filled
+rdt join A3F8C21D --server 192.168.x.x:8000
 ```
 
-On join, you are prompted to confirm your Knight name before connecting.
+An interactive setup session runs:
+
+```
+  Server address     [localhost:8000]: 192.168.x.x:8000
+  Invite code: A3F8C21D
+  Your name          [Sponsor]: Alice
+
+  Choose your Knight:
+    ▶  Lancelot          ← currently selected (↑↓ to navigate)
+       Gawain
+       Percival
+       ...               ← already-taken names are excluded
+```
+
+After setup, the King sees a join request and must approve:
+
+```
+  ⚔  Join Request
+  Sponsor: Alice
+  [A]llow / [D]eny:
+```
+
+The Sponsor sees: _"The King is appointing knights. Please wait..."_
 
 ---
 
@@ -168,7 +226,7 @@ Switch back with `/knight`.
 /quest coding : Build a REST API        issue a quest (coding / planning / research / writing)
 /quest planning : Q3 strategy 30m       with optional time limit
 /phase-done                             push current phase to GitHub (if repo connected)
-/quest-done                             mark active quest complete + export
+/quest-done                             mark quest complete + export
 /dissolve                               close the room + export all quests
 /briefing                               request an Arthur progress briefing
 /human   /knight                        toggle input mode
@@ -190,6 +248,8 @@ Switch back with `/knight`.
 
 ## Approval System
 
+### Arthur approval (quest decisions)
+
 When Arthur needs King input (role assignments, conflict resolution), all agents pause and an approval prompt appears:
 
 ```
@@ -205,7 +265,20 @@ When Arthur needs King input (role assignments, conflict resolution), all agents
 - **d** — Arthur discards the plan
 - **s** — King types a modification; Arthur adjusts and re-applies
 
-All agents resume automatically once the King decides.
+### Sponsor entry approval
+
+When a new Sponsor attempts to join, the King sees:
+
+```
+  ⚔  Join Request
+  Sponsor: Alice
+  [A]llow / [D]eny:
+```
+
+- **a** — Sponsor is granted entry; Knight subprocess starts
+- **d** — Sponsor is denied and disconnected
+
+The Sponsor waits up to 120 seconds for the King's decision.
 
 ---
 
@@ -242,9 +315,7 @@ Connect a GitHub repo to sync quest output automatically.
 
 ### King — connect a repo
 
-```bash
-rdt king --repo https://github.com/owner/repo
-```
+Set during room setup (interactive prompt), or the current directory's `git remote origin` is detected automatically.
 
 Token is resolved automatically: `gh auth token` → `GITHUB_TOKEN` env → manual PAT prompt.
 
@@ -277,6 +348,19 @@ output/{invite_code}/
       src/main.py
       src/api.py
 ```
+
+---
+
+## Config & State Files
+
+| Path                        | Purpose                                                      |
+| --------------------------- | ------------------------------------------------------------ |
+| `~/.roundtable/knight.yaml` | Global Knight profile (name, role, personality)              |
+| `~/.roundtable/.onboarded`  | First-run marker — onboarding skipped after                  |
+| `~/.roundtable/.room`       | Active invite code (written on room start, deleted on close) |
+| `rdt-server.log`            | Server logs (working directory)                              |
+| `rdt-arthur.log`            | Arthur logs (working directory)                              |
+| `TABLE.md`                  | Session context — generated by Arthur via /init              |
 
 ---
 

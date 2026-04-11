@@ -160,41 +160,59 @@ team-harness/
 
 ## CLI Usage
 
+### First Run — Onboarding
+
+On the very first `rdt` invocation (any command), an interactive onboarding walkthrough runs automatically.
+The user chooses King or Sponsor path for a step-by-step guide.
+State is stored at `~/.roundtable/.onboarded` — skipped on all subsequent runs.
+
 ### King (host)
 
 ```bash
-rdt king                              # default room name, port 8000, all interfaces
-rdt king --name "My Room"             # custom room name
-rdt king --host 100.85.30.48          # bind to specific IP (e.g. Tailscale)
-rdt king --host 100.85.30.48 --port 9000
+rdt king
 ```
 
-On start, the terminal prints:
+An interactive setup session runs before the room opens (room name, host, port, output path, GitHub repo).
+LAN IP is auto-detected. If a `git remote origin` is found in the current directory, the user is prompted to use it.
+
+On start, Arthur's ASCII figure is displayed alongside the invite code box:
 
 ```
-  Room : My Room
-  Code : A3F8C21D
-  LAN  : ws://192.168.x.x:8000
-  Join : rdt join A3F8C21D --server 192.168.x.x:8000
+      (O)        ╔══════════════════════════════════╗
+       █          ║  Room        : My Room           ║
+       █          ║  Invite Code : A3F8C21D          ║
+ ██████+██████    ║  Join        : rdt join A3F8C21D ║
+     │   │        ║  Saved to    : ~/.roundtable/.room║
+     ...           ╚══════════════════════════════════╝
 ```
 
-The invite code is also saved to `.room` in the working directory.
+The invite code is saved to `~/.roundtable/.room` (deleted on room close).
 
 ### Sponsor (participant)
 
 ```bash
-rdt join CODE                                          # localhost:8000
-rdt join CODE --server 192.168.x.x:8000               # LAN
-rdt join CODE --server 100.85.30.48:8000               # Tailscale
-rdt join CODE --server 100.85.30.48:8000 --knight my_knight.yaml
+rdt join                                   # prompts for everything
+rdt join CODE                              # code pre-filled
+rdt join CODE --server 192.168.x.x:8000    # server pre-filled
+rdt join CODE --knight my_knight.yaml      # explicit knight profile
 ```
+
+An interactive setup session runs (server address, invite code, sponsor name, Knight name picker).
+Knight names are shown as an arrow-key list. Already-taken names are excluded via `GET /rooms/{code}/knights`.
+
+After setup, **the King must approve the Sponsor's entry**:
+
+- King sees: `⚔  Join Request / Sponsor: Alice / [A]llow / [D]eny`
+- Sponsor sees: _"The King is appointing knights. Please wait..."_
+- Timeout: 120 seconds. Denial disconnects the Sponsor immediately.
+- On approval, the Knight subprocess starts automatically.
 
 Knight profile resolution order:
 
 1. `--knight PATH` (explicit)
 2. `./knight.yaml` (current directory)
 3. `./config/knight_template.yaml` (current directory)
-4. `~/.config/rdt/knight.yaml` (global fallback)
+4. `~/.roundtable/knight.yaml` (global fallback)
 
 If none found, the profile wizard runs automatically before connecting.
 
@@ -206,7 +224,7 @@ rdt knight init --force   # overwrite existing global profile
 rdt knight show           # print current global profile
 ```
 
-Global profile is saved to `~/.config/rdt/knight.yaml` and applies from any directory.
+Global profile is saved to `~/.roundtable/knight.yaml` and applies from any directory.
 
 ---
 
@@ -368,8 +386,13 @@ feature/xxx  →  dev  →  (release)  →  main  [tag vx.x.x]
 - Whispers are delivered only to the target Knight client but are logged server-side.
 - Arthur **must** write a summary to SQLite when a session closes.
 - Invite codes are 8-character hex (`token_hex(4).upper()`) — alphanumeric only, no special chars.
-- The `.room` file in the working directory holds the active invite code during a session.
-- Global knight profile lives at `~/.config/rdt/knight.yaml` — auto-generated on first `rdt` invocation. If absent on `rdt join`, the wizard runs automatically before connecting.
+- All config and state lives under `~/.roundtable/`: `knight.yaml`, `.onboarded`, `.room`.
+- The `.room` file (`~/.roundtable/.room`) holds the active invite code during a session — deleted on room close.
+- Global knight profile lives at `~/.roundtable/knight.yaml` — auto-generated on first `rdt` invocation. If absent on `rdt join`, the wizard runs automatically before connecting.
+- First-run onboarding triggers on any `rdt` command when `~/.roundtable/.onboarded` is absent.
+- `rdt king` and `rdt join` both run interactive setup sessions before connecting (`_setup_king()` / `_setup_sponsor()`).
+- Sponsor entry requires King approval: server holds the WebSocket open with `asyncio.Event` (120s timeout). Only TUI connections (role=sponsor, no `knight_name`) go through the gate — Knight subprocesses do not.
+- Knight name picker uses `prompt_toolkit.Application` with arrow-key navigation. Taken names fetched from `GET /rooms/{code}/knights` before showing the list.
 - Server logs go to `rdt-server.log`, Arthur logs to `rdt-arthur.log` in the working directory.
 - `TABLE.md` in the working directory is auto-generated by Arthur via `/init` — provides shared session context for Knights and Arthur.
 - `client/tui/widgets.py` is empty and kept only for import compatibility.
