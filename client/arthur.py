@@ -61,6 +61,16 @@ class ArthurAgent:
         self._work_branch: str = ""               # round-table-{invite_code}
         self._work_clone_dir: str = ""            # ./round-table-work/{invite_code}/
         self._auth_remote: str = ""               # https://x-access-token:TOKEN@github.com/owner/repo.git
+        # /init state
+        self._init_in_progress = False
+        self._init_answers: list[str] = []
+        self._init_question_idx = 0
+        self._init_questions = [
+            "1/4 — 프로젝트 / 코드베이스 배경을 설명해주세요.\n(예: 무엇을 만드는 팀인가요? 기술 스택은?)",
+            "2/4 — 오늘 세션에 참여할 Knight 수와 각자의 역할을 알려주세요.\n(예: 3명 — Backend, Frontend, DevOps)",
+            "3/4 — 이번 Quest 유형과 목표를 알려주세요.\n(예: coding — REST API CRUD 구현)",
+            "4/4 — 추가 컨텍스트나 제약사항이 있나요?\n(없으면 Enter)",
+        ]
 
     # ------------------------------------------------------------------
     # Entry point
@@ -123,6 +133,10 @@ class ArthurAgent:
                 asyncio.create_task(self._push_phase(phase_number))
             elif mtype == "github_finalize":
                 asyncio.create_task(self._finalize_github())
+            elif mtype == "init_request":
+                asyncio.create_task(self._handle_init_request())
+            elif mtype == "init_answer":
+                asyncio.create_task(self._handle_init_answer(msg.get("content", "")))
 
     async def _event_poll_loop(self):
         while True:
@@ -692,6 +706,64 @@ Principles:
                 "session_id": session_id,
                 "content": content,
             }))
+
+    # ------------------------------------------------------------------
+    # /init — TABLE.md generation via King Q&A
+    # ------------------------------------------------------------------
+
+    async def _handle_init_request(self):
+        self._init_in_progress = True
+        self._init_answers = []
+        self._init_question_idx = 0
+        await self._send_decision(
+            "[/init] TABLE.md를 생성합니다. 4개의 질문에 답해주세요.\n\n"
+            + self._init_questions[0]
+        )
+
+    async def _handle_init_answer(self, answer: str):
+        if not self._init_in_progress:
+            return
+        self._init_answers.append(answer.strip() or "(없음)")
+        self._init_question_idx += 1
+
+        if self._init_question_idx < len(self._init_questions):
+            await self._send_decision(self._init_questions[self._init_question_idx])
+        else:
+            await self._generate_table_md()
+
+    async def _generate_table_md(self):
+        self._init_in_progress = False
+        labels = ["프로젝트 배경", "팀 구성", "Quest 유형/목표", "추가 컨텍스트"]
+        qa = "\n".join(
+            f"Q: {labels[i]}\nA: {self._init_answers[i]}"
+            for i in range(len(self._init_answers))
+        )
+        prompt = f"""다음 정보를 바탕으로 TABLE.md 파일을 생성하세요.
+이 파일은 Claude Code가 다음 세션에서 읽어 컨텍스트를 파악하는 데 사용됩니다.
+
+{qa}
+
+아래 섹션을 포함한 마크다운으로 작성하세요:
+- # TABLE.md — Session Context
+- ## Project Background
+- ## Team
+- ## Quest
+- ## Constraints / Notes
+- ## Status  ← "Initialized — waiting for sponsors to join" 로 고정
+
+각 섹션을 간결하고 구체적으로 작성하세요. 마크다운 본문만 출력하세요."""
+
+        content = await self._call_claude(prompt, focus="TABLE.md generation")
+        if content:
+            Path("TABLE.md").write_text(content, encoding="utf-8")
+            await self._send_decision(
+                "[/init complete] TABLE.md 생성 완료.\n"
+                "Sponsors를 초대하면 Knights가 이 컨텍스트를 참조합니다."
+            )
+        else:
+            await self._send_decision("[/init] TABLE.md 생성 실패. 다시 /init을 시도해주세요.")
+
+    # ------------------------------------------------------------------
 
     async def _load_github_config(self):
         """Read GitHub config from DB and set up working clone + branch."""

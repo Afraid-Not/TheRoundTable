@@ -614,6 +614,19 @@ async def _handle_message(
             session_id=await _get_active_session(room_id),
         )
 
+    elif msg_type == "init_request" and role == "king":
+        arthur_pid = await _get_arthur_pid(room_id)
+        if arthur_pid:
+            await manager.send(arthur_pid, {"type": "init_request"})
+
+    elif msg_type == "init_answer" and role == "king":
+        arthur_pid = await _get_arthur_pid(room_id)
+        if arthur_pid:
+            await manager.send(arthur_pid, {
+                "type": "init_answer",
+                "content": data.get("content", ""),
+            })
+
     elif msg_type == "github_pull_notify" and role == "arthur":
         # Arthur signals phase push complete → broadcast to all Knights
         branch = data.get("branch", "")
