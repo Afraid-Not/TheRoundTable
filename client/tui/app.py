@@ -421,6 +421,15 @@ class RoundTableApp:
                 prefix = "◆ [RESUMED TASK]" if msg.get("resumed") else "◆ [TASK]"
                 _p(f"{_DIM}[{_ts()}]{_R} {_CYA}{prefix} {task}{_R}")
 
+        elif t == "role_assigned":
+            knight_name_ra = msg.get("knight_name", "")
+            role_ra        = msg.get("role", "")
+            personality_ra = msg.get("personality", "")
+            if knight_name_ra == self._knight_name:
+                _sys(f"[Role Assigned] Your Knight's role: {role_ra} — {personality_ra}")
+            else:
+                _sys(f"[Role Assigned] {knight_name_ra}: {role_ra}")
+
         elif t == "sprint_start":
             number = msg.get("number", 1)
             todos = msg.get("todos", [])

@@ -229,6 +229,7 @@ class ArthurAgent:
 
         if trigger == "quest_started":
             await self._announce_quest(quest_id, payload)
+            await self._assign_knight_roles(quest_id, payload)
             await self._design_canvas(quest_id, payload)
             return
         else:
@@ -243,6 +244,108 @@ Keep it concise — 2-3 sentences."""
 
         response = await self._call_claude(prompt, focus="Role coordination")
         await self._send_decision(response)
+
+    async def _assign_knight_roles(self, quest_id: int, payload: dict):
+        """Assign roles to Knights that joined without a role (no global knight.yaml with role).
+        Knights with an existing role in DB are skipped. Called once per quest start."""
+        if not self._room_id:
+            return
+
+        async with get_db() as db:
+            cur = await db.execute(
+                """SELECT knight_name, knight_role, knight_personality FROM participants
+                   WHERE room_id = ? AND role = 'sponsor' AND left_at IS NULL""",
+                (self._room_id,),
+            )
+            all_knights = await cur.fetchall()
+
+        need_assign = [k for k in all_knights if not (k["knight_role"] or "").strip()]
+        have_role   = [k for k in all_knights if (k["knight_role"] or "").strip()]
+
+        if not need_assign:
+            return  # all knights have explicit roles from their global yaml
+
+        quest_type  = payload.get("type", "coding")
+        title       = payload.get("title", "")
+        description = payload.get("description", "")
+
+        existing_block = "\n".join(
+            f"- {k['knight_name']}: {k['knight_role']}" for k in have_role
+        ) if have_role else "None"
+
+        names = ", ".join(k["knight_name"] for k in need_assign)
+
+        prompt = f"""Assign a role and personality to each Knight for this collaborative quest.
+
+Quest type: {quest_type}
+Quest title: {title}
+Quest description (first 300 chars): {description[:300]}
+
+Total knights in session: {len(all_knights)}
+Knights with existing roles (do NOT duplicate these roles):
+{existing_block}
+
+Knights needing assignment: {names}
+
+Assign roles that complement each other and fit the quest type. Use 2–4 words for the role. Personality is one concise sentence.
+
+Respond with exactly one line per knight in this format:
+KNIGHT:<name>|ROLE:<role>|PERSONALITY:<one sentence>
+
+Output only the assignment lines."""
+
+        response = await self._call_claude(prompt, focus="Role assignment")
+
+        assignments: dict[str, dict] = {}
+        for line in (response or "").splitlines():
+            line = line.strip()
+            if not line.startswith("KNIGHT:"):
+                continue
+            try:
+                parts = dict(seg.split(":", 1) for seg in line.split("|") if ":" in seg)
+                name        = parts.get("KNIGHT", "").strip()
+                role        = parts.get("ROLE", "").strip()
+                personality = parts.get("PERSONALITY", "").strip()
+                if name and role:
+                    assignments[name] = {"role": role, "personality": personality}
+            except Exception:
+                continue
+
+        if not assignments:
+            return
+
+        # Update DB directly (Arthur has DB access)
+        async with get_db() as db:
+            for name, a in assignments.items():
+                await db.execute(
+                    "UPDATE participants SET knight_role=?, knight_personality=? WHERE room_id=? AND knight_name=?",
+                    (a["role"], a["personality"], self._room_id, name),
+                )
+            await db.commit()
+
+        # Notify each knight via WS — server will relay role_assigned
+        for name, a in assignments.items():
+            await self._ws.send(json.dumps({
+                "type": "role_assign",
+                "knight_name": name,
+                "role": a["role"],
+                "personality": a["personality"],
+            }))
+
+        # Save yaml files for resume support
+        knights_dir = Path("round-table-work") / self.invite_code / "knights"
+        knights_dir.mkdir(parents=True, exist_ok=True)
+        for name, a in assignments.items():
+            yaml_path = knights_dir / f"{name}.yaml"
+            yaml_path.write_text(
+                f'name: "{name}"\nrole: "{a["role"]}"\npersonality: "{a["personality"]}"\n',
+                encoding="utf-8",
+            )
+            print(f"[Arthur] Role saved: {yaml_path}", flush=True)
+
+        # Announce assignments
+        lines = "\n".join(f"- {n}: {a['role']} — {a['personality']}" for n, a in assignments.items())
+        await self._send_decision(f"[Role Assignment]\n{lines}")
 
     async def _announce_quest(self, quest_id: int, payload: dict):
         """Summarize the full quest description and announce it to Knights."""

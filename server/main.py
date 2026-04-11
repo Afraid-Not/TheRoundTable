@@ -1012,6 +1012,27 @@ async def _handle_message(
                 )
                 await db.commit()
 
+    elif msg_type == "role_assign" and role == "arthur":
+        target_kname_ra = data.get("knight_name")
+        new_role_ra     = data.get("role", "")
+        new_personality_ra = data.get("personality", "")
+        if not target_kname_ra:
+            return
+        # Arthur already updated DB directly; just relay to knight's connection
+        async with db_factory() as db:
+            cur = await db.execute(
+                "SELECT id FROM participants WHERE room_id=? AND knight_name=? AND left_at IS NULL ORDER BY joined_at DESC LIMIT 1",
+                (room_id, target_kname_ra),
+            )
+            target_row = await cur.fetchone()
+        if target_row:
+            await manager.send(target_row["id"], {
+                "type": "role_assigned",
+                "knight_name": target_kname_ra,
+                "role": new_role_ra,
+                "personality": new_personality_ra,
+            })
+
     elif msg_type == "sprint_retro" and role == "arthur":
         sprint_id_sr = data.get("sprint_id")
         if sprint_id_sr:

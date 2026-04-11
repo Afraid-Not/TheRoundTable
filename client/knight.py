@@ -71,6 +71,7 @@ class KnightAgent:
     _github_repo: str = field(default="", repr=False)
     _repo_path: str = field(default="", repr=False)   # local clone path (set via --repo-path)
     _pending_pull: str = field(default="", repr=False) # git pull command to inject before next response
+    _save_profile_dir: str = field(default="", repr=False)  # if set, save assigned role here
 
     # Response debounce wait time (seconds) — respond only once when messages arrive in rapid succession
     DEBOUNCE_SECONDS: float = 2.5
@@ -107,6 +108,17 @@ class KnightAgent:
         msg_type = msg.get("type")
         sender = msg.get("from", "")
         content = msg.get("content", "")
+
+        if msg_type == "role_assigned":
+            if msg.get("knight_name") == self.config.name:
+                self.config.role        = msg.get("role", self.config.role)
+                self.config.personality = msg.get("personality", self.config.personality)
+                print(f"[{self.config.name}] Role assigned: {self.config.role}", flush=True)
+                self._history.append({
+                    "role": "SYSTEM",
+                    "content": f"[Role Assigned] You are now: {self.config.role}. {self.config.personality}",
+                })
+            return
 
         if msg_type == "github_pull_notify":
             branch = msg.get("branch", "")
@@ -451,6 +463,8 @@ async def main():
     parser.add_argument("--knight-role", default=None, help="Override knight role from yaml")
     parser.add_argument("--knight-personality", default=None, help="Override knight personality from yaml")
     parser.add_argument("--repo-path", default="", help="Local path to cloned GitHub repo")
+    parser.add_argument("--no-global-role", action="store_true", default=False,
+                        help="Knight has no explicit global role — save Arthur's assignment to disk")
     args = parser.parse_args()
 
     config = KnightConfig.from_yaml(args.knight)
@@ -469,6 +483,8 @@ async def main():
     )
     if args.repo_path:
         agent._repo_path = args.repo_path
+    if args.no_global_role:
+        agent._save_profile_dir = str(Path("round-table-work") / args.invite / "knights")
     await agent.run()
 
 

@@ -69,6 +69,19 @@ def _find_knight_yaml() -> str | None:
     return None
 
 
+def _has_global_role() -> bool:
+    """Returns True if ~/.roundtable/knight.yaml exists and has a non-empty role field."""
+    global_path = _global_knight_path()
+    if not global_path.exists():
+        return False
+    try:
+        import yaml as _yaml
+        data = _yaml.safe_load(global_path.read_text(encoding="utf-8"))
+        return bool((data or {}).get("role", "").strip())
+    except Exception:
+        return False
+
+
 def _drain(proc: subprocess.Popen, log_path: str) -> None:
     """Write subprocess stdout to a log file (silent)."""
     with open(log_path, "a", encoding="utf-8", buffering=1) as f:
@@ -814,13 +827,14 @@ def cmd_join(args) -> int:
 
     config = KnightConfig.from_yaml(knight_yaml)
     knight_name = setup._knight_name_override
+    global_role = _has_global_role()
 
     join_payload = {
         "type": "join",
         "role": "sponsor",
         "sponsor_name": setup.sponsor,
-        "knight_role": config.role,
-        "knight_personality": config.personality,
+        "knight_role": config.role if global_role else "",
+        "knight_personality": config.personality if global_role else "",
     }
 
     knight_proc_holder: list[subprocess.Popen | None] = [None]
@@ -843,6 +857,8 @@ def cmd_join(args) -> int:
         ]
         if local_repo_path:
             cmd += ["--repo-path", local_repo_path]
+        if not global_role:
+            cmd += ["--no-global-role"]
         knight_proc_holder[0] = subprocess.Popen(cmd)
 
     session_info = {
@@ -1216,6 +1232,12 @@ def _resume_as_knight(code: str, session: dict) -> int:
     knight_yaml = session.get("knight_yaml") or _find_knight_yaml()
     github_repo = session.get("github_repo", "")
 
+    # Check for Arthur-assigned profile from previous session
+    session_knight_dir = Path("round-table-work") / code / "knights"
+    session_knight_yaml = session_knight_dir / f"{knight_name}.yaml"
+    if session_knight_yaml.exists() and not _has_global_role():
+        knight_yaml = str(session_knight_yaml)
+
     if not server.startswith("ws://") and not server.startswith("wss://"):
         server = f"ws://{server}"
 
@@ -1300,13 +1322,14 @@ def _resume_as_knight(code: str, session: dict) -> int:
     from client.tui.app import RoundTableApp
 
     config = KnightConfig.from_yaml(knight_yaml)
+    global_role = _has_global_role()
 
     join_payload = {
         "type": "join",
         "role": "sponsor",
         "sponsor_name": sponsor,
-        "knight_role": config.role,
-        "knight_personality": config.personality,
+        "knight_role": config.role if global_role else "",
+        "knight_personality": config.personality if global_role else "",
     }
 
     knight_proc_holder: list[subprocess.Popen | None] = [None]
@@ -1327,6 +1350,8 @@ def _resume_as_knight(code: str, session: dict) -> int:
         ]
         if local_repo_path:
             cmd += ["--repo-path", local_repo_path]
+        if not global_role:
+            cmd += ["--no-global-role"]
         knight_proc_holder[0] = subprocess.Popen(cmd)
 
     app = RoundTableApp(
