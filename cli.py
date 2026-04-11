@@ -757,16 +757,16 @@ def cmd_king(args) -> int:
     finally:
         _room_file_king.unlink(missing_ok=True)
         _local_check = "localhost" if host == "0.0.0.0" else host
-        if _server_alive(_local_check, port):
-            # Server still running — session continues without King TUI
-            print(f"\n  TUI closed. Server and Arthur are still running.")
-            print(f"  Resume  : {_c(f'rdt resume {invite_code}', _GREEN)}")
-            print(f"  Dissolve: reconnect and type {_c('/dissolve', _YELLOW)}")
-        else:
-            # Server stopped (dissolved) — clean up
+        if getattr(app, "_dissolved", False) or not _server_alive(_local_check, port):
+            # Room was dissolved or server already dead — kill everything
             _kill(arthur_proc, server_proc)
             _pids_path(invite_code).unlink(missing_ok=True)
             print(f"\n  Room '{args.name}' closed.")
+        else:
+            # King left without dissolving — server/Arthur keep running
+            print(f"\n  TUI closed. Server and Arthur are still running.")
+            print(f"  Resume  : {_c(f'rdt resume {invite_code}', _GREEN)}")
+            print(f"  Dissolve: reconnect and type {_c('/dissolve', _YELLOW)}")
 
     return 0
 
@@ -1534,14 +1534,14 @@ def cmd_resume(args) -> int:
         app.run()
     finally:
         _room_file.unlink(missing_ok=True)
-        if _server_alive(_local, port):
-            print(f"\n  TUI closed. Server still running.")
-            print(f"  Resume  : {_c(f'rdt resume {invite_code}', _GREEN)}")
-        else:
+        if getattr(app, "_dissolved", False) or not _server_alive(_local, port):
             if server_proc or arthur_proc:
                 _kill(arthur_proc, server_proc)
             _pids_path(invite_code).unlink(missing_ok=True)
             print(f"\n  Room '{room['name']}' closed.")
+        else:
+            print(f"\n  TUI closed. Server still running.")
+            print(f"  Resume  : {_c(f'rdt resume {invite_code}', _GREEN)}")
 
     return 0
 

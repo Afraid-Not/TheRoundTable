@@ -725,7 +725,7 @@ async def _handle_message(
                 print(f"  {f}", flush=True)
 
         await manager.broadcast(room_id, {
-            "type": "system",
+            "type": "room_dissolved",
             "content": f"The Round Table is dissolved. {len(created)} files exported to {OUTPUT_BASE}/",
         })
 

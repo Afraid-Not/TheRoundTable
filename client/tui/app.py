@@ -167,6 +167,7 @@ class RoundTableApp:
         self._session: PromptSession | None = None
         self._input_mode = "knight"
         self._approval_id: int | None = None
+        self._dissolved = False
         self._awaiting_suggestion = False
         self._init_in_progress = False
         self._pending_join: dict | None = None  # pending sponsor join request (King side)
@@ -339,6 +340,13 @@ class RoundTableApp:
             _p(f"\n{_YEL}{_B}  ⚔  Join Request{_R}")
             _p(f"  Sponsor: {_B}{sponsor}{_R}")
             _p(f"  {_YEL}[A]llow / [D]eny{_R}\n")
+
+        elif t == "room_dissolved":
+            _sys(msg.get("content", "The Round Table is dissolved."))
+            self._dissolved = True
+            self._running = False
+            if self._session and self._session.app.is_running:
+                self._session.app.exit()
 
         elif t == "king_disconnected":
             _sys(msg.get("content", "King has disconnected. Session paused."))
